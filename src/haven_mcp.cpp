@@ -224,7 +224,9 @@ bool McpProcessBridge::start() {
         for (const auto& a : config_.args) argv.push_back(const_cast<char*>(a.c_str()));
         argv.push_back(nullptr);
 
-        if (!config_.cwd.empty()) chdir(config_.cwd.c_str());
+        if (!config_.cwd.empty()) {
+            if (chdir(config_.cwd.c_str()) != 0) _exit(127);
+        }
         execvp(config_.command.c_str(), argv.data());
         _exit(127);
     }

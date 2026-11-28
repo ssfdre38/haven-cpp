@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     int device_id = 0;
     bool skip_cpu_parity = false;
     bool exact_mode = false;
+    bool q8_decode = false;
     bool fp32_act = false;
     bool fp32_kv = false;
     bool fp32_prefill = false;
@@ -46,6 +47,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeats" && i + 1 < argc) repeats = std::max(1, std::stoi(argv[++i]));
         else if (a == "--skip-parity") skip_cpu_parity = true;
         else if (a == "--exact") { exact_mode = true; fp32_act = true; fp32_kv = true; fp32_prefill = true; }
+        else if (a == "--q8-decode") q8_decode = true;
         else if (a == "--fp32-act") fp32_act = true;
         else if (a == "--fp32-kv") fp32_kv = true;
         else if (a == "--fp32-prefill") fp32_prefill = true;
@@ -91,13 +93,14 @@ int main(int argc, char** argv) {
               << ", F=" << mc.hidden_dim << ", V=" << mc.vocab_size
               << ", MoE=" << (mc.expert_count > 0 ? (std::to_string(mc.expert_count) + "E/top" + std::to_string(mc.expert_used_count)) : "dense")
               << ", TurboV=" << mc.turbo_version
-              << ", Precision=" << (exact_mode ? "EXACT(F32-Act+F32-KV+F32-Prefill)" : (fp32_act ? "F32-Act" : "FAST-Q8"))
+              << ", Precision=" << (exact_mode ? "EXACT(F32-Act+F32-KV+F32-Prefill)" : (fp32_act ? "F32-Act" : (q8_decode ? "FAST-Q8" : "HYBRID(F32-Decode+F16-Prefill)")))
               << (host_pleias ? ", HostPleias" : "") << ")\n";
 
     CudaEngineConfig ccfg;
     ccfg.device_id = device_id;
     ccfg.max_seq_len = max_seq_len;
     ccfg.max_prefill_chunk = 256;
+    ccfg.exact_fp32_decode = !q8_decode;
     ccfg.exact_fp32_activations = fp32_act;
     ccfg.fp32_kv_cache = fp32_kv;
     ccfg.fp32_prefill = fp32_prefill;

@@ -8,8 +8,8 @@
 namespace haven {
 
 FlashAttentionCpu::FlashAttentionCpu(uint32_t head_dim)
-    : head_dim_(head_dim)
 {
+    (void)head_dim;
     scores_scratch_.resize(FLASH_BLOCK_BC, 0.0f);
 }
 

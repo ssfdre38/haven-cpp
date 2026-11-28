@@ -1719,13 +1719,14 @@ __global__ void k_moe_router_topk(const float* __restrict__ logits, const float*
     int* idx_o = exp_idx_out + static_cast<size_t>(s) * static_cast<size_t>(K_used);
     float* w_o = exp_w_out + static_cast<size_t>(s) * static_cast<size_t>(K_used);
 
-    __shared__ float probs[256];
+    // Exact FP64 softmax over tiny E<=256 router logits (<1 us) prevents borderline Top-K expert flips vs CPU!
+    __shared__ double probs[256];
     const int tid = threadIdx.x;
     float local_max = -INFINITY;
     for (int e = tid; e < E; e += blockDim.x) local_max = fmaxf(local_max, row[e]);
     local_max = warp_reduce_max(local_max);
     __shared__ float sm_max[8];
-    __shared__ float sm_sum[8];
+    __shared__ double sm_sum[8];
     const int wid = tid >> 5, lane = tid & 31;
     if (lane == 0) sm_max[wid] = local_max;
     __syncthreads();
@@ -1735,24 +1736,24 @@ __global__ void k_moe_router_topk(const float* __restrict__ logits, const float*
         if (lane == 0) sm_max[0] = v;
     }
     __syncthreads();
-    const float max_v = sm_max[0];
+    const double max_v = static_cast<double>(sm_max[0]);
 
-    float local_sum = 0.0f;
+    double local_sum = 0.0;
     for (int e = tid; e < E; e += blockDim.x) {
-        const float ex = expf(row[e] - max_v);
+        const double ex = exp(static_cast<double>(row[e]) - max_v);
         probs[e] = ex;
         local_sum += ex;
     }
-    local_sum = warp_reduce_sum(local_sum);
+    local_sum = warp_reduce_sum_f64(local_sum);
     if (lane == 0) sm_sum[wid] = local_sum;
     __syncthreads();
     if (wid == 0) {
-        float v = (lane < (blockDim.x >> 5)) ? sm_sum[lane] : 0.0f;
-        v = warp_reduce_sum(v);
-        if (lane == 0) sm_sum[0] = (v > 1e-30f) ? (1.0f / v) : 1.0f;
+        double v = (lane < (blockDim.x >> 5)) ? sm_sum[lane] : 0.0;
+        v = warp_reduce_sum_f64(v);
+        if (lane == 0) sm_sum[0] = (v > 1e-30) ? (1.0 / v) : 1.0;
     }
     __syncthreads();
-    const float inv_sum = sm_sum[0];
+    const double inv_sum = sm_sum[0];
     for (int e = tid; e < E; e += blockDim.x) probs[e] *= inv_sum;
     __syncthreads();
 
@@ -1761,15 +1762,15 @@ __global__ void k_moe_router_topk(const float* __restrict__ logits, const float*
         double top_p[64];
         for (int k = 0; k < K_used; ++k) {
             int best_e = 0;
-            float best_p = -1.0f;
+            double best_p = -1.0;
             for (int e = 0; e < E; ++e) {
                 if (probs[e] > best_p) { best_p = probs[e]; best_e = e; }
             }
             idx_o[k] = best_e;
-            if (k < 64) top_p[k] = static_cast<double>(best_p);
-            w_o[k]   = best_p;
-            w_sum   += static_cast<double>(best_p);
-            probs[best_e] = -2.0f;
+            if (k < 64) top_p[k] = best_p;
+            w_o[k]   = static_cast<float>(best_p);
+            w_sum   += best_p;
+            probs[best_e] = -2.0;
         }
         if (w_sum < 6.103515625e-5) w_sum = 6.103515625e-5;
         for (int k = 0; k < K_used; ++k) {
@@ -2479,6 +2480,7 @@ struct HavenCudaEngine::Impl {
     bool has_pleias = false;
     bool tied_emb = true;
     bool use_cuda_graph = true;
+    bool exact_fp32_decode = true;
     bool exact_fp32_act = false;
     bool fp32_kv = false;
     bool fp32_prefill = false;
@@ -2618,7 +2620,7 @@ struct HavenCudaEngine::Impl {
                         float scale_out = 1.0f, bool reuse_q8 = false, bool force_exact_f32 = false) {
         const int N = W.rows;
         const int K = W.cols;
-        const bool use_f32_act = exact_fp32_act || force_exact_f32;
+        const bool use_f32_act = exact_fp32_act || force_exact_f32 || (S <= 1 && exact_fp32_decode);
         if (S <= 1) {
             if (use_f32_act) {
                 k_gemv_quant_q8<false><<<(N + 3) >> 2, 128, 0, stream>>>(
@@ -2813,7 +2815,7 @@ struct HavenCudaEngine::Impl {
                 const int k_n = gl.has_kv ? kv_dim : 0;
                 const int v_n = (gl.has_kv && !gl.k_eq_v && gl.attn_v.valid()) ? kv_dim : 0;
                 const int total_qkv = q_dim + k_n + v_n;
-                if (exact_fp32_act) {
+                if (exact_fp32_act || exact_fp32_decode) {
                     k_fused_qkv_gemv_q8<false><<<(total_qkv + 3) >> 2, 128, 0, stream>>>(
                         gl.attn_q.ptr, gl.attn_q.type, gl.attn_q.row_bytes, gl.d_attn_q_bias,
                         gl.has_kv ? gl.attn_k.ptr : nullptr, gl.attn_k.type, gl.attn_k.row_bytes, gl.d_attn_k_bias,
@@ -2899,7 +2901,7 @@ struct HavenCudaEngine::Impl {
 
             // 2h. Dense Shared FFN
             if (S == 1) {
-                if (exact_fp32_act) {
+                if (exact_fp32_act || exact_fp32_decode) {
                     k_fused_ffn_gu_act_q8<false><<<(F_hid + 3) >> 2, 128, 0, stream>>>(
                         gl.ffn_gate.ptr, gl.ffn_gate.type, gl.ffn_gate.row_bytes,
                         gl.ffn_up.ptr,   gl.ffn_up.type,   gl.ffn_up.row_bytes,
@@ -2994,8 +2996,9 @@ struct HavenCudaEngine::Impl {
                             d_moe_out, K_used, F_exp, D);
                     }
                 } else {
+                    const bool exact_moe_s1 = exact_fp32_act || (S == 1 && exact_fp32_decode);
                     dim3 gu_grid((K_used * F_exp + 3) >> 2, static_cast<unsigned int>(S), 1);
-                    if (exact_fp32_act) {
+                    if (exact_moe_s1) {
                         k_moe_gu_act_q8<false><<<gu_grid, 128, 0, stream>>>(
                             gl.moe_gu.ptr, gl.moe_gu.type, gl.moe_gu.row_bytes,
                             gl.moe_g.ptr,  gl.moe_g.type,  gl.moe_g.row_bytes,
@@ -3014,7 +3017,7 @@ struct HavenCudaEngine::Impl {
                     if (mc.turbo_hadamard_moe_down > 0 && (F_exp % static_cast<int>(mc.turbo_hadamard_moe_down)) == 0) {
                         launch_fwht(d_moe_act, S * K_used * F_exp, static_cast<int>(mc.turbo_hadamard_moe_down));
                     }
-                    const bool exact_moe_dn = exact_fp32_act || (mc.turbo_hadamard_moe_down == 0);
+                    const bool exact_moe_dn = exact_moe_s1 || (mc.turbo_hadamard_moe_down == 0);
                     dim3 dn_grid((D + 3) >> 2, static_cast<unsigned int>(S), 1);
                     if (exact_moe_dn) {
                         k_moe_down_accum_q8<false><<<dn_grid, 128, 0, stream>>>(
@@ -3233,6 +3236,7 @@ bool HavenCudaEngine::initialize(const HavenEngine& host_engine, const CudaEngin
     impl_->max_seq_len_runtime = std::max(64, cfg.max_seq_len);
     impl_->max_S = std::clamp(cfg.max_prefill_chunk, 1, 512);
     impl_->use_cuda_graph = cfg.use_cuda_graph;
+    impl_->exact_fp32_decode = cfg.exact_fp32_decode;
     impl_->exact_fp32_act = cfg.exact_fp32_activations;
     impl_->fp32_kv = cfg.fp32_kv_cache;
     impl_->fp32_prefill = cfg.fp32_prefill;

@@ -14,7 +14,8 @@ struct CudaEngineConfig {
     int max_seq_len = 2048;              // Static KV cache capacity per KV-owning layer
     int max_prefill_chunk = 512;         // Max tokens per cuBLAS prefill / grouped MoE chunk
     bool use_cuda_graph = true;          // Single-shot CUDA Graph capture for zero-launch-overhead B=1 decode
-    bool exact_fp32_activations = false; // Zero-quantization FP32-act GEMV (weights stay 4-bit in VRAM, zero Q8_1 error!)
+    bool exact_fp32_decode = true;       // Exact FP32-act S=1 decode by default (faster than Q8 on Ada/Turing + zero Q8 decode error!)
+    bool exact_fp32_activations = false; // Zero-quantization FP32-act everywhere (prefill + decode, weights stay 4-bit in VRAM)
     bool fp32_kv_cache = false;          // Store K/V cache in full FP32 instead of FP16 (zero KV mantissa truncation!)
     bool fp32_prefill = false;           // Dequantize W -> F32 + strict FP32 cuBLAS SGEMM prefill (zero FP16 truncation!)
     bool host_resident_pleias = false;   // Keep Pleias per_layer_token_embd on host RAM (~2.1 GiB VRAM saved on E4B!)

@@ -49,6 +49,7 @@ struct TpuServerOptions {
     bool enable_onchip = false;
     bool enable_cuda_native = false;
     bool force_cuda_pjrt = false;
+    bool exact_math = false;
     bool use_int8 = true;
     bool use_int4 = false;
     bool use_fp8_kv = false;
@@ -392,6 +393,9 @@ private:
             model_loaded_ = false;
             return false;
         }
+        if (tpu_opts_.exact_math) {
+            haven_engine_.set_exact_math(true);
+        }
 
         current_model_path_ = target_path;
         current_model_name_ = std::filesystem::path(target_path).filename().string();
@@ -419,9 +423,15 @@ private:
             HavenCudaEngine::is_cuda_compiled() && HavenCudaEngine::get_device_count() > 0) {
             CudaEngineConfig ccfg;
             ccfg.max_seq_len = std::clamp(tpu_opts_.max_seq_len, 256, 8192);
+            if (tpu_opts_.exact_math) {
+                ccfg.exact_fp32_activations = true;
+                ccfg.fp32_kv_cache = true;
+                ccfg.fp32_prefill = true;
+            }
             std::cout << "[HavenServer] Initializing Native Zero-Compile-Time CUDA Engine ("
                       << HavenCudaEngine::get_device_summary(ccfg.device_id)
-                      << ", max_seq=" << ccfg.max_seq_len << ")...\n" << std::flush;
+                      << ", max_seq=" << ccfg.max_seq_len
+                      << (tpu_opts_.exact_math ? ", mode=EXACT" : ", mode=HYBRID-F32-Decode") << ")...\n" << std::flush;
             if (cuda_engine_.initialize(haven_engine_, ccfg)) {
                 cuda_native_active_ = true;
                 const auto& cm = cuda_engine_.get_metrics();
@@ -3334,6 +3344,7 @@ int main(int argc, char** argv) {
                       << "  --model <path>            GGUF or MLX model path to load\n"
                       << "  --tpu, --tpu-onchip       Serve dense/MoE transformers on Cloud TPU (libtpu.so) or auto-fallback CUDA\n"
                       << "  --gpu, --cuda             Serve on NVIDIA CUDA GPU (native zero-compile CUDA if compiled, else PJRT)\n"
+                      << "  --exact                   Exact FP32-activation math (+ FP32 KV & FP32 prefill on CUDA for 1.00000000 parity)\n"
                       << "  --cuda-pjrt               Force OpenXLA PJRT CUDA plugin (xla_cuda_plugin.so) instead of native CUDA\n"
                       << "  --tpu-replicas <1|2|4|8>  Tensor-parallel chips over Optical ICI / NVLink (default: auto)\n"
                       << "  --tpu-batch <1..256>      Multi-tenant HBM3/VRAM KV slots (1=interactive, 16..256=continuous batching)\n"
@@ -3366,6 +3377,8 @@ int main(int argc, char** argv) {
             tpu_opts.enable_cuda_native = true;
             tpu_opts.enable_onchip = true;
             if (tpu_opts.libtpu_path.empty()) tpu_opts.libtpu_path = "cuda";
+        } else if (arg == "--exact") {
+            tpu_opts.exact_math = true;
         } else if (arg == "--cuda-pjrt") {
             tpu_opts.enable_cuda_native = false;
             tpu_opts.force_cuda_pjrt = true;

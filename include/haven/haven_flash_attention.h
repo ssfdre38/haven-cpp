@@ -41,7 +41,6 @@ public:
     );
 
 private:
-    [[maybe_unused]] uint32_t head_dim_;
     std::vector<float> scores_scratch_;
 };
 
