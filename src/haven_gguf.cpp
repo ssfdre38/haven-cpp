@@ -310,8 +310,33 @@ bool GgufLoader::parse_header() {
         std::memcpy(&val_type, ptr, sizeof(val_type));
         ptr += 4;
 
-        // Ignore multimodal tower sub-configs (.vision.*, .audio.*) so they never overwrite LLM geometry
-        if (key.find(".vision.") != std::string::npos || key.find(".audio.") != std::string::npos) {
+        // Parse multimodal vision tower sub-config (.vision.*) cleanly without overwriting LLM geometry; skip .audio.*
+        if (key.find(".vision.") != std::string::npos) {
+            if (ends_with(key, ".vision.block_count") && (val_type == 4 || val_type == 10)) {
+                if (!read_uint_val(val_type, config_.vision_num_layers)) return false;
+            } else if (ends_with(key, ".vision.embedding_length") && (val_type == 4 || val_type == 10)) {
+                if (!read_uint_val(val_type, config_.vision_embedding_dim)) return false;
+            } else if (ends_with(key, ".vision.feed_forward_length") && (val_type == 4 || val_type == 10)) {
+                if (!read_uint_val(val_type, config_.vision_hidden_dim)) return false;
+            } else if (ends_with(key, ".vision.attention.head_count") && (val_type == 4 || val_type == 10)) {
+                if (!read_uint_val(val_type, config_.vision_num_heads)) return false;
+            } else if (ends_with(key, ".vision.patch_size") && (val_type == 4 || val_type == 10)) {
+                if (!read_uint_val(val_type, config_.vision_patch_size)) return false;
+            } else if (ends_with(key, ".vision.num_channels") && (val_type == 4 || val_type == 10)) {
+                if (!read_uint_val(val_type, config_.vision_num_channels)) return false;
+            } else if (ends_with(key, ".vision.projector.scale_factor") && (val_type == 4 || val_type == 10)) {
+                if (!read_uint_val(val_type, config_.vision_pooling_kernel_size)) return false;
+            } else if ((ends_with(key, ".vision.attention.layer_norm_epsilon") ||
+                        ends_with(key, ".vision.attention.layer_norm_rms_epsilon")) &&
+                       (val_type == 6 || val_type == 12)) {
+                if (!read_float_val(val_type, config_.vision_rms_norm_eps)) return false;
+            } else if (ends_with(key, ".vision.rope.freq_base") && (val_type == 6 || val_type == 12)) {
+                if (!read_float_val(val_type, config_.vision_rope_theta)) return false;
+            } else {
+                if (!skip_gguf_value(val_type, ptr, end)) return false;
+            }
+        }
+        else if (key.find(".audio.") != std::string::npos) {
             if (!skip_gguf_value(val_type, ptr, end)) return false;
         }
         else if (key == "general.architecture" && val_type == 8) {

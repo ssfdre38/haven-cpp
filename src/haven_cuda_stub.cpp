@@ -35,4 +35,9 @@ bool HavenCudaEngine::forward_prefill(const std::vector<uint32_t>&, int, float*,
     return false;
 }
 
+bool HavenCudaEngine::forward_prefill_multimodal(const std::vector<uint32_t>&, int, const std::vector<MultimodalEmbeddingSlice>&, float*, uint32_t*) {
+    last_error_ = "Native CUDA backend not initialized.";
+    return false;
+}
+
 } // namespace haven

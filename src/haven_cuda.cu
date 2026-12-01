@@ -1597,7 +1597,8 @@ __global__ void k_gqa_attention(const float* __restrict__ Q,
                                 float* __restrict__ attn_out,
                                 int S, const int* __restrict__ d_pos, int start_pos_val, int max_seq_len,
                                 int H, int Hkv, int HD,
-                                int swa_win, bool is_swa, float attn_scale, float attn_softcap) {
+                                int swa_win, bool is_swa, float attn_scale, float attn_softcap,
+                                const int* __restrict__ d_bidir_end = nullptr) {
     const int h = blockIdx.x;
     const int s = blockIdx.y;
     if (h >= H || s >= S || !k_cache || !v_cache) return;
@@ -1620,13 +1621,20 @@ __global__ void k_gqa_attention(const float* __restrict__ Q,
     }
     __syncthreads();
 
-    const int raw_seq_len = start_pos + s + 1;
+    const int cur_pos = start_pos + s;
+    int raw_seq_len = cur_pos + 1;
+    if (is_swa && d_bidir_end != nullptr) {
+        const int bend = d_bidir_end[s];
+        if (bend > raw_seq_len) {
+            raw_seq_len = min(bend, cur_pos + swa_win);
+        }
+    }
     const int seq_len = min(raw_seq_len, max_seq_len);
     if (seq_len <= 0) {
         for (int d = tid; d < HD; d += blockDim.x) oh[d] = 0.0f;
         return;
     }
-    const int s_start = is_swa ? max(0, seq_len - swa_win) : 0;
+    const int s_start = is_swa ? max(0, cur_pos - swa_win + 1) : 0;
     const bool use_sinks = (is_swa && s_start > 4);
     const int active_len = use_sinks ? (4 + (seq_len - s_start)) : (seq_len - s_start);
 
@@ -2501,6 +2509,8 @@ struct HavenCudaEngine::Impl {
 
     // Activation & Q8_1 scratch buffers
     uint32_t* d_tok_ids = nullptr;
+    uint32_t* d_pleias_tok_ids = nullptr;
+    int*      d_bidir_end = nullptr;
     float* d_x = nullptr;
     float* d_norm = nullptr;
     float* d_q = nullptr;
@@ -2765,7 +2775,10 @@ struct HavenCudaEngine::Impl {
     // Core GPU Transformer Graph Body (100% stream-enqueueable & CUDA-Graph capturable for S==1!)
     void enqueue_transformer_body(const uint32_t* d_ids_ptr, int S,
                                   const int* d_pos_ptr, int start_pos_val,
-                                  bool compute_lm_head, bool compute_argmax) {
+                                  bool compute_lm_head, bool compute_argmax,
+                                  const std::vector<MultimodalEmbeddingSlice>* chunk_mm_slices = nullptr,
+                                  const uint32_t* d_pleias_ids_ptr = nullptr,
+                                  const int* d_bidir_end_ptr = nullptr) {
         const int D = static_cast<int>(mc.embedding_dim);
         const int L = static_cast<int>(mc.num_layers);
         const int H = static_cast<int>(mc.num_heads);
@@ -2773,14 +2786,26 @@ struct HavenCudaEngine::Impl {
         const bool use_gelu = (mc.ffn_activation == FfnActivation::GELU);
         const int swa_win = (mc.sliding_window > 0) ? static_cast<int>(mc.sliding_window) : 512;
 
-        // 1. Gather Token Embeddings on GPU
+        // 1. Gather Token Embeddings on GPU (+ optional SigLIP projected visual embedding overlay)
         const float emb_scale = mc.is_gemma ? static_cast<float>(std::sqrt(static_cast<double>(D))) : 1.0f;
         dequant_embed_rows(tok_emb, d_ids_ptr, S, V, d_x, emb_scale);
+        if (chunk_mm_slices && !chunk_mm_slices->empty()) {
+            for (const auto& sl : *chunk_mm_slices) {
+                if (!sl.embeddings || sl.num_tokens <= 0 || sl.token_offset < 0 || sl.token_offset + sl.num_tokens > S) continue;
+                cudaMemcpyAsync(
+                    d_x + static_cast<size_t>(sl.token_offset) * static_cast<size_t>(D),
+                    sl.embeddings,
+                    static_cast<size_t>(sl.num_tokens) * static_cast<size_t>(D) * sizeof(float),
+                    cudaMemcpyHostToDevice,
+                    stream);
+            }
+        }
 
         // 1b. Optional Pleias Per-Layer Embeddings (Gemma 4.5 E2B / E4B)
         if (has_pleias) {
             if (!host_resident_pleias) {
-                dequant_embed_rows(pl_tok_emb, d_ids_ptr, S, V, d_pl_emb, 16.0f);
+                const uint32_t* pl_ids = d_pleias_ids_ptr ? d_pleias_ids_ptr : d_ids_ptr;
+                dequant_embed_rows(pl_tok_emb, pl_ids, S, V, d_pl_emb, 16.0f);
             }
             if (pl_model_proj.valid()) {
                 linear_forward(pl_model_proj, nullptr, d_x, d_pl_proj, S, static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))));
@@ -2880,12 +2905,14 @@ struct HavenCudaEngine::Impl {
                 k_gqa_attention<float><<<attn_grid, 256, 0, stream>>>(
                     d_q, kv_src.d_k_cache_f32, kv_src.d_v_cache_f32, d_attn_h,
                     S, d_pos_ptr, start_pos_val, static_cast<int>(max_seq_len_runtime),
-                    H, kv_src.n_kv_heads, HD, swa_win, gl.is_swa, attn_scale, mc.attn_logit_softcapping);
+                    H, kv_src.n_kv_heads, HD, swa_win, gl.is_swa, attn_scale, mc.attn_logit_softcapping,
+                    gl.is_swa ? d_bidir_end_ptr : nullptr);
             } else {
                 k_gqa_attention<__half><<<attn_grid, 256, 0, stream>>>(
                     d_q, kv_src.d_k_cache, kv_src.d_v_cache, d_attn_h,
                     S, d_pos_ptr, start_pos_val, static_cast<int>(max_seq_len_runtime),
-                    H, kv_src.n_kv_heads, HD, swa_win, gl.is_swa, attn_scale, mc.attn_logit_softcapping);
+                    H, kv_src.n_kv_heads, HD, swa_win, gl.is_swa, attn_scale, mc.attn_logit_softcapping,
+                    gl.is_swa ? d_bidir_end_ptr : nullptr);
             }
 
             // 2f. Attention Output Projection + Optional Post-Attn Norm + Residual 1
@@ -3131,13 +3158,49 @@ struct HavenCudaEngine::Impl {
     }
 
     bool run_prefill_chunk(const uint32_t* h_tokens, int S, int start_pos,
-                           float* out_last_logits, uint32_t* out_next_token, std::string& err) {
+                           float* out_last_logits, uint32_t* out_next_token, std::string& err,
+                           const std::vector<MultimodalEmbeddingSlice>* chunk_mm_slices = nullptr) {
         const int V = static_cast<int>(mc.vocab_size);
         cudaMemcpyAsync(d_tok_ids, h_tokens, static_cast<size_t>(S) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-        if (host_resident_pleias) {
+
+        const uint32_t* pl_ids_dev = nullptr;
+        const int* bidir_dev = nullptr;
+        if (chunk_mm_slices && !chunk_mm_slices->empty()) {
+            bool any_bidir = false;
+            std::vector<uint32_t> h_pl_ids(h_tokens, h_tokens + S);
+            std::vector<int> h_bidir(static_cast<size_t>(S), -1);
+            for (const auto& sl : *chunk_mm_slices) {
+                if (!sl.embeddings || sl.num_tokens <= 0) continue;
+                const int lo = std::max(0, sl.token_offset);
+                const int hi = std::min(S, sl.token_offset + sl.num_tokens);
+                const int abs_end = start_pos + sl.token_offset + sl.num_tokens;
+                for (int i = lo; i < hi; ++i) {
+                    h_pl_ids[static_cast<size_t>(i)] = mc.pad_token_id;
+                    if (sl.bidirectional) {
+                        h_bidir[static_cast<size_t>(i)] = abs_end;
+                        any_bidir = true;
+                    }
+                }
+            }
+            if (has_pleias) {
+                if (host_resident_pleias) {
+                    stage_host_pleias_rows(h_pl_ids.data(), S);
+                } else {
+                    cudaMemcpyAsync(d_pleias_tok_ids, h_pl_ids.data(), static_cast<size_t>(S) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+                    pl_ids_dev = d_pleias_tok_ids;
+                }
+            }
+            if (any_bidir) {
+                cudaMemcpyAsync(d_bidir_end, h_bidir.data(), static_cast<size_t>(S) * sizeof(int), cudaMemcpyHostToDevice, stream);
+                bidir_dev = d_bidir_end;
+            }
+        } else if (host_resident_pleias) {
             stage_host_pleias_rows(h_tokens, S);
         }
-        enqueue_transformer_body(d_tok_ids, S, nullptr, start_pos, (out_last_logits || out_next_token), (out_next_token != nullptr));
+
+        enqueue_transformer_body(d_tok_ids, S, nullptr, start_pos,
+                                 (out_last_logits || out_next_token), (out_next_token != nullptr),
+                                 chunk_mm_slices, pl_ids_dev, bidir_dev);
 
         if (out_next_token) {
             cudaMemcpyAsync(h_am_out, d_am_out, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
@@ -3475,8 +3538,10 @@ bool HavenCudaEngine::initialize(const HavenEngine& host_engine, const CudaEngin
     auto alloc_f32 = [&](size_t elems) -> float* {
         return static_cast<float*>(impl_->alloc_gpu(elems * sizeof(float), scratch_bytes));
     };
-    impl_->d_step_args = static_cast<uint32_t*>(impl_->alloc_gpu(2 * sizeof(uint32_t), scratch_bytes));
-    impl_->d_tok_ids   = static_cast<uint32_t*>(impl_->alloc_gpu(Smax * sizeof(uint32_t), scratch_bytes));
+    impl_->d_step_args      = static_cast<uint32_t*>(impl_->alloc_gpu(2 * sizeof(uint32_t), scratch_bytes));
+    impl_->d_tok_ids        = static_cast<uint32_t*>(impl_->alloc_gpu(Smax * sizeof(uint32_t), scratch_bytes));
+    impl_->d_pleias_tok_ids = static_cast<uint32_t*>(impl_->alloc_gpu(Smax * sizeof(uint32_t), scratch_bytes));
+    impl_->d_bidir_end      = static_cast<int*>(impl_->alloc_gpu(Smax * sizeof(int), scratch_bytes));
     impl_->d_x       = alloc_f32(Smax * static_cast<size_t>(D));
     impl_->d_norm    = alloc_f32(Smax * static_cast<size_t>(D));
     impl_->d_q       = alloc_f32(Smax * static_cast<size_t>(impl_->max_q_dim));
@@ -3537,7 +3602,8 @@ bool HavenCudaEngine::initialize(const HavenEngine& host_engine, const CudaEngin
 
     const bool prefill_scratch_ok = impl_->fp32_prefill ? (impl_->d_w_f32 != nullptr) : (impl_->d_x_f16 != nullptr && impl_->d_w_f16 != nullptr);
     const bool core_scratch_ok =
-        impl_->d_step_args && impl_->d_tok_ids && impl_->d_x && impl_->d_norm &&
+        impl_->d_step_args && impl_->d_tok_ids && impl_->d_pleias_tok_ids && impl_->d_bidir_end &&
+        impl_->d_x && impl_->d_norm &&
         impl_->d_q && impl_->d_k && impl_->d_v && impl_->d_attn_h && impl_->d_attn_o &&
         impl_->d_ffn_g && impl_->d_ffn_u && impl_->d_ffn_d && impl_->d_logits &&
         impl_->d_am_vals && impl_->d_am_idx && impl_->d_am_out &&
@@ -3614,6 +3680,15 @@ bool HavenCudaEngine::forward_prefill(const std::vector<uint32_t>& tokens,
                                       int start_pos,
                                       float* out_last_logits,
                                       uint32_t* out_next_token) {
+    static const std::vector<MultimodalEmbeddingSlice> kEmptySlices;
+    return forward_prefill_multimodal(tokens, start_pos, kEmptySlices, out_last_logits, out_next_token);
+}
+
+bool HavenCudaEngine::forward_prefill_multimodal(const std::vector<uint32_t>& tokens,
+                                                 int start_pos,
+                                                 const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                                                 float* out_last_logits,
+                                                 uint32_t* out_next_token) {
     if (!initialized_ || !impl_ || tokens.empty()) {
         last_error_ = "HavenCudaEngine not initialized or empty prompt.";
         return false;
@@ -3626,18 +3701,45 @@ bool HavenCudaEngine::forward_prefill(const std::vector<uint32_t>& tokens,
         return false;
     }
     if (cudaSetDevice(cfg_.device_id) != cudaSuccess) {
-        last_error_ = "cudaSetDevice failed in forward_prefill.";
+        last_error_ = "cudaSetDevice failed in forward_prefill_multimodal.";
         return false;
     }
+    const int D = static_cast<int>(impl_->mc.embedding_dim);
     auto t0 = std::chrono::high_resolution_clock::now();
     int offset = 0;
     while (offset < total) {
-        const int chunk = std::min(impl_->max_S, total - offset);
+        int chunk = std::min(impl_->max_S, total - offset);
+        // Never split a bidirectional vision span across two prefill chunks when it fits in max_S
+        if (!mm_slices.empty()) {
+            for (const auto& sl : mm_slices) {
+                if (!sl.bidirectional || sl.num_tokens <= 0) continue;
+                const int sl_start = sl.token_offset;
+                const int sl_end   = sl.token_offset + sl.num_tokens;
+                if (sl_start > offset && sl_start < offset + chunk && sl_end > offset + chunk && sl.num_tokens <= impl_->max_S) {
+                    chunk = sl_start - offset;
+                }
+            }
+        }
+        std::vector<MultimodalEmbeddingSlice> local_slices;
+        for (const auto& sl : mm_slices) {
+            if (!sl.embeddings || sl.num_tokens <= 0) continue;
+            const int ov_start = std::max(offset, sl.token_offset);
+            const int ov_end   = std::min(offset + chunk, sl.token_offset + sl.num_tokens);
+            if (ov_end > ov_start) {
+                MultimodalEmbeddingSlice loc;
+                loc.token_offset  = ov_start - offset;
+                loc.num_tokens    = ov_end - ov_start;
+                loc.embeddings    = sl.embeddings + static_cast<size_t>(ov_start - sl.token_offset) * static_cast<size_t>(D);
+                loc.bidirectional = sl.bidirectional;
+                local_slices.push_back(loc);
+            }
+        }
         const bool is_last = (offset + chunk == total);
         if (!impl_->run_prefill_chunk(tokens.data() + offset, chunk, start_pos + offset,
                                       is_last ? out_last_logits : nullptr,
                                       is_last ? out_next_token : nullptr,
-                                      last_error_)) {
+                                      last_error_,
+                                      local_slices.empty() ? nullptr : &local_slices)) {
             return false;
         }
         offset += chunk;

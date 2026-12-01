@@ -58,6 +58,17 @@ public:
                          float* out_last_logits = nullptr,
                          uint32_t* out_next_token = nullptr) = 0;
 
+    // 2b. Multimodal prompt prefill injecting projected SigLIP visual embeddings at image spans.
+    virtual bool prefill_multimodal(const uint32_t* tokens,
+                                    size_t count,
+                                    int start_pos,
+                                    const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                                    float* out_last_logits = nullptr,
+                                    uint32_t* out_next_token = nullptr) {
+        (void)mm_slices;
+        return prefill(tokens, count, start_pos, out_last_logits, out_next_token);
+    }
+
     // 3. Single-token decode step at position `pos`.
     virtual bool decode_step(uint32_t token,
                              int pos,

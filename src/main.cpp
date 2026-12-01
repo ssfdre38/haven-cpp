@@ -1,6 +1,7 @@
 #include "haven/haven_engine.h"
 #include "haven/haven_intelligence.h"
 #include "haven/haven_session.h"
+#include "haven/haven_reasoning.h"
 #include <iostream>
 #include <chrono>
 #include <vector>
@@ -224,6 +225,13 @@ int main(int argc, char** argv) {
     bool host_pleias = false;
     bool inspect_only = false;
     bool inspect_json = false;
+    bool enable_thinking = false;
+    bool has_persona_flag = false;
+    std::string persona_mode = "aura";
+    std::string one_shot_prompt;
+    std::vector<std::string> image_paths;
+    int max_tokens = 512;
+    int max_soft_tokens = 280;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -242,23 +250,48 @@ int main(int argc, char** argv) {
         } else if (arg == "--inspect-json") {
             inspect_only = true;
             inspect_json = true;
+        } else if (arg == "--think") {
+            enable_thinking = true;
+        } else if (arg == "--persona" && i + 1 < argc) {
+            persona_mode = argv[++i];
+            has_persona_flag = true;
+        } else if ((arg == "--image" || arg == "--img") && i + 1 < argc) {
+            image_paths.push_back(argv[++i]);
+        } else if ((arg == "--prompt" || arg == "-p") && i + 1 < argc) {
+            one_shot_prompt = argv[++i];
+        } else if (arg == "--max-tokens" && i + 1 < argc) {
+            max_tokens = std::clamp(std::atoi(argv[++i]), 1, 8192);
+        } else if (arg == "--max-soft-tokens" && i + 1 < argc) {
+            max_soft_tokens = std::clamp(std::atoi(argv[++i]), 70, 1120);
+        } else if (arg == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: haven-cli.exe [options] [model_path.gguf]\n\n"
                       << "Options:\n"
-                      << "  --chat, -c      Launch interactive companion chat REPL (default)\n"
-                      << "  --inspect, -i   Zero-mmap GGUF header DNA probe & microkernel routing plan (<2 ms)\n"
-                      << "  --inspect-json  Machine-readable JSON output for --inspect\n"
-                      << "  --gpu, --cuda   Accelerate interactive chat with native zero-compile CUDA backend\n"
-                      << "  --cpu           Force native AVX2+FMA CPU backend\n"
-                      << "  --exact         Enable exact FP32-activation math (+ FP32 KV/prefill on CUDA) for 0.999999+ parity\n"
-                      << "  --host-pleias   Keep Gemma 4 Pleias token table on host RAM (~2.1 GiB VRAM saved on E4B)\n"
-                      << "  --bench, -b     Run 12-system enterprise benchmark suite\n"
-                      << "  --tpu, -t       Run TPU fabric & Pathways asynchronous accelerator benchmark\n"
-                      << "  --help, -h      Display this help menu\n";
+                      << "  --chat, -c              Launch interactive companion chat REPL (default)\n"
+                      << "  --model <path>          GGUF model path to load\n"
+                      << "  --prompt, -p <text>     One-shot non-interactive prompt (exits after reply)\n"
+                      << "  --image <path>          Attach PNG/JPEG/BMP image for native SigLIP vision (repeatable)\n"
+                      << "  --max-soft-tokens <N>   Gemma 4 vision token budget: 70|140|280|560|1120 (default: 280)\n"
+                      << "  --max-tokens <N>        Maximum tokens to generate (default: 512)\n"
+                      << "  --think                 Enable Gemma 4 <|think|> reasoning channel\n"
+                      << "  --persona <none|aura>   System persona (default: none for --prompt/--image, aura for REPL)\n"
+                      << "  --inspect, -i           Zero-mmap GGUF header DNA probe & microkernel routing plan (<2 ms)\n"
+                      << "  --inspect-json          Machine-readable JSON output for --inspect\n"
+                      << "  --gpu, --cuda           Accelerate chat with native zero-compile CUDA backend\n"
+                      << "  --cpu                   Force native AVX2+FMA CPU backend\n"
+                      << "  --exact                 Enable exact FP32-activation math (+ FP32 KV/prefill on CUDA)\n"
+                      << "  --host-pleias           Keep Gemma 4 Pleias token table on host RAM (~2.1 GiB VRAM saved on E4B)\n"
+                      << "  --bench, -b             Run 12-system enterprise benchmark suite\n"
+                      << "  --tpu, -t               Run TPU fabric & Pathways asynchronous accelerator benchmark\n"
+                      << "  --help, -h              Display this help menu\n";
             return 0;
         } else if (!arg.starts_with("-")) {
             model_path = arg;
         }
+    }
+    if (!has_persona_flag && (!one_shot_prompt.empty() || !image_paths.empty())) {
+        persona_mode = "none";
     }
 
     // Header-first Model Intelligence Probe & Zero-Bloat Microkernel Module Activation
@@ -330,25 +363,161 @@ int main(int argc, char** argv) {
     auto session = haven::HavenSessionFactory::create_for_plan(haven_engine, intel_plan, scfg, session_log);
     auto sm = session->get_metrics();
 
+    // Helper: build system prompt honoring --persona and --think
+    std::string system_prompt;
+    {
+        std::string sys_inner;
+        if (enable_thinking) sys_inner += "<|think|>\n";
+        if (persona_mode == "aura") {
+            std::string dp = haven::HavenEngine::get_default_system_prompt();
+            const size_t s0 = dp.find("<|turn>system\n");
+            const size_t s1 = dp.rfind("<turn|>");
+            if (s0 != std::string::npos && s1 != std::string::npos && s1 > s0 + 14) {
+                sys_inner += dp.substr(s0 + 14, s1 - (s0 + 14));
+            }
+        }
+        if (!sys_inner.empty()) {
+            if (sys_inner != "<|think|>\n" && sys_inner.back() == '\n') sys_inner.pop_back();
+            system_prompt = "<|turn>system\n" + sys_inner + "<turn|>\n";
+        }
+    }
+
+    // One-Shot CLI Mode (--prompt and/or --image)
+    if (!one_shot_prompt.empty() || !image_paths.empty()) {
+        std::string user_text = one_shot_prompt.empty() ? "Describe this image accurately and concisely." : one_shot_prompt;
+        std::vector<haven::EncodedVisionImage> encoded_imgs;
+        std::vector<haven::MultimodalEmbeddingSlice> mm_slices;
+        std::vector<uint32_t> tokens;
+
+        if (!image_paths.empty() && !haven_engine.has_vision()) {
+            std::cerr << "❌ Model does not include an embedded Gemma 4 SigLIP vision tower.\n";
+            return 1;
+        }
+
+        if (!system_prompt.empty()) {
+            auto st = haven_engine.tokenize(system_prompt, true);
+            tokens.insert(tokens.end(), st.begin(), st.end());
+        }
+        {
+            auto ut = haven_engine.tokenize("<|turn>user\n", tokens.empty());
+            tokens.insert(tokens.end(), ut.begin(), ut.end());
+        }
+
+        encoded_imgs.reserve(image_paths.size());
+        const auto& vcfg = haven_engine.get_vision_encoder().get_config();
+        for (const auto& ipath : image_paths) {
+            haven::EncodedVisionImage enc;
+            std::string verr;
+            if (!haven_engine.get_vision_encoder().encode_image_file(ipath, enc, verr, max_soft_tokens)) {
+                std::cerr << "❌ Vision encode failed for '" << ipath << "': " << verr << "\n";
+                return 1;
+            }
+            std::cout << "👁️ [Vision] " << ipath << " (" << enc.orig_width << "x" << enc.orig_height
+                      << " -> " << enc.resized_width << "x" << enc.resized_height
+                      << ", " << enc.num_soft_tokens << " soft tokens in "
+                      << std::fixed << std::setprecision(1) << enc.encode_ms << " ms)\n" << std::flush;
+            encoded_imgs.push_back(std::move(enc));
+            const auto& stored = encoded_imgs.back();
+
+            tokens.push_back(vcfg.boi_token_id);
+            haven::MultimodalEmbeddingSlice sl;
+            sl.token_offset  = static_cast<int>(tokens.size());
+            sl.num_tokens    = stored.num_soft_tokens;
+            sl.embeddings    = stored.embeddings.data();
+            sl.bidirectional = stored.use_bidirectional_swa;
+            mm_slices.push_back(sl);
+            tokens.insert(tokens.end(), static_cast<size_t>(stored.num_soft_tokens), vcfg.image_token_id);
+            tokens.push_back(vcfg.eoi_token_id);
+        }
+
+        {
+            auto tail = haven_engine.tokenize(user_text + "<turn|>\n<|turn>model\n", false);
+            tokens.insert(tokens.end(), tail.begin(), tail.end());
+        }
+
+        session->reset_kv_cache();
+        std::vector<float> logits(haven_engine.get_config().vocab_size, 0.0f);
+        auto pf0 = std::chrono::high_resolution_clock::now();
+        bool ok_pf = mm_slices.empty()
+            ? session->prefill(tokens.data(), tokens.size(), 0, logits.data(), nullptr)
+            : session->prefill_multimodal(tokens.data(), tokens.size(), 0, mm_slices, logits.data(), nullptr);
+        auto pf1 = std::chrono::high_resolution_clock::now();
+        if (!ok_pf) {
+            std::cerr << "❌ Prefill failed: " << session->get_last_error() << "\n";
+            return 1;
+        }
+        double pf_ms = std::chrono::duration<double, std::milli>(pf1 - pf0).count();
+        std::cout << "⚡ [Prefill] " << tokens.size() << " tokens in " << std::fixed << std::setprecision(1)
+                  << pf_ms << " ms (" << (pf_ms > 0.0 ? (tokens.size() * 1000.0 / pf_ms) : 0.0) << " tok/s)\n\n" << std::flush;
+
+        int active_kv_pos = static_cast<int>(tokens.size());
+        const int max_ctx = std::max(1, static_cast<int>(haven_engine.get_config().max_context_length));
+        std::vector<uint32_t> generated;
+        haven::Gemma4ReasoningParser rparser;
+        bool printed_thought_hdr = false;
+        bool printed_answer_hdr = false;
+
+        auto gen0 = std::chrono::high_resolution_clock::now();
+        for (int g = 0; g < max_tokens && active_kv_pos < max_ctx; ++g) {
+            uint32_t next_tok = haven_engine.get_sampler().sample(
+                logits.data(), haven_engine.get_config().vocab_size, generated);
+            generated.push_back(next_tok);
+            if (haven_engine.get_tokenizer().is_stop_token(next_tok)) break;
+
+            std::string piece = haven_engine.detokenize(next_tok);
+            if (piece.find("<turn|>") != std::string::npos ||
+                piece.find("<end_of_turn>") != std::string::npos ||
+                piece.find("<eos>") != std::string::npos ||
+                piece.find("<|turn") != std::string::npos) {
+                break;
+            }
+            std::string r_delta, c_delta;
+            rparser.feed(piece, r_delta, c_delta);
+            if (!r_delta.empty()) {
+                if (!printed_thought_hdr) { std::cout << "💭 [Thought]\n"; printed_thought_hdr = true; }
+                std::cout << r_delta << std::flush;
+            }
+            if (!c_delta.empty()) {
+                if (printed_thought_hdr && !printed_answer_hdr) { std::cout << "\n\n💬 [Answer]\n"; printed_answer_hdr = true; }
+                std::cout << c_delta << std::flush;
+            }
+            session->decode_step(next_tok, active_kv_pos++, logits.data(), nullptr);
+        }
+        std::string r_rem, c_rem;
+        rparser.flush(r_rem, c_rem);
+        if (!r_rem.empty()) std::cout << r_rem;
+        if (!c_rem.empty()) {
+            if (printed_thought_hdr && !printed_answer_hdr) std::cout << "\n\n💬 [Answer]\n";
+            std::cout << c_rem;
+        }
+        auto gen1 = std::chrono::high_resolution_clock::now();
+        double gen_ms = std::chrono::duration<double, std::milli>(gen1 - gen0).count();
+        std::cout << "\n\n✓ Generated " << generated.size() << " tokens in " << std::fixed << std::setprecision(1)
+                  << gen_ms << " ms (" << (gen_ms > 0.0 ? (generated.size() * 1000.0 / gen_ms) : 0.0) << " tok/s)\n";
+        return 0;
+    }
+
     // ========================================================================
     // Interactive Sovereign Chat REPL (Aura Companion)
     // ========================================================================
     std::cout << "\n==================================================================\n";
-    std::cout << "✨ HAVEN SOVEREIGN AI COMPANION CLI (AURA)\n";
+    std::cout << "✨ HAVEN SOVEREIGN AI COMPANION CLI\n";
     std::cout << "   " << session->backend_name() << " — " << sm.device_summary << "\n";
     std::cout << "==================================================================\n";
     std::cout << "✓ GGUF Model: " << model_path << " (" << std::fixed << std::setprecision(1) << load_ms << " ms)\n";
+    std::cout << "✓ Vision Tower: " << (haven_engine.has_vision() ? "ACTIVE (use /image <path> to attach)" : "text-only") << "\n";
     std::cout << "✓ Cognitive Memories: " << haven_engine.get_memory_count() << " active memory anchors\n";
     std::cout << "✓ Sovereign Plugins: " << haven_engine.get_plugin_manager().get_plugin_count() << " registered (" << haven_engine.get_plugin_manager().get_active_plugin_count() << " active in RAM, on-demand hot-loading)\n";
-    std::cout << "✓ Commands: /reset, /memory, /plugins, /plugins unload, /tool <action>, /exit\n";
+    std::cout << "✓ Commands: /image <path>, /reset, /memory, /plugins, /plugins unload, /tool <action>, /exit\n";
     std::cout << "------------------------------------------------------------------\n\n";
 
-    const std::string system_prompt = haven::HavenEngine::get_default_system_prompt();
+    std::vector<std::string> pending_repl_images;
 
     int active_kv_pos = 0;
     auto init_system_prompt = [&]() {
         session->reset_kv_cache();
         active_kv_pos = 0;
+        if (system_prompt.empty()) return;
         auto sys_tokens = haven_engine.tokenize(system_prompt, true); // add <bos> on startup
         std::cout << "⏳ Warming cognitive mind & prefilling system prompt (" << sys_tokens.size() << " tokens)..." << std::flush;
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -424,6 +593,19 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (user_input.rfind("/image ", 0) == 0) {
+            std::string ipath = user_input.substr(7);
+            while (!ipath.empty() && (ipath.front() == ' ' || ipath.front() == '"')) ipath.erase(ipath.begin());
+            while (!ipath.empty() && (ipath.back() == ' ' || ipath.back() == '"')) ipath.pop_back();
+            if (!haven_engine.has_vision()) {
+                std::cout << "⚠️ Loaded model does not include an embedded Gemma 4 SigLIP vision tower.\n";
+            } else if (!ipath.empty()) {
+                pending_repl_images.push_back(ipath);
+                std::cout << "👁️ [Attached image for next message]: " << ipath << "\n";
+            }
+            continue;
+        }
+
         if (user_input.rfind("/tool", 0) == 0) {
             std::string cmd = user_input.substr(5);
             while (!cmd.empty() && cmd.front() == ' ') cmd.erase(cmd.begin());
@@ -445,10 +627,42 @@ int main(int argc, char** argv) {
 
         std::cout << "💭 (Aura is processing...)\r" << std::flush;
 
-        // Format turn with Gemma 4 chat template and dynamic plugin capabilities
-        std::string turn_prompt = "<|turn>user\n" + user_input + "<turn|>\n<|turn>model\n";
-        auto turn_tokens = haven_engine.tokenize(turn_prompt, false);
-        haven_engine.get_plugin_manager().dispatch_prompt_prefill(turn_prompt, turn_tokens);
+        // Format turn with Gemma 4 chat template (+ any attached /image frames)
+        std::vector<haven::EncodedVisionImage> turn_encoded_imgs;
+        std::vector<haven::MultimodalEmbeddingSlice> turn_mm_slices;
+        std::vector<uint32_t> turn_tokens;
+        if (!pending_repl_images.empty() && haven_engine.has_vision()) {
+            auto hdr = haven_engine.tokenize("<|turn>user\n", active_kv_pos == 0);
+            turn_tokens.insert(turn_tokens.end(), hdr.begin(), hdr.end());
+            turn_encoded_imgs.reserve(pending_repl_images.size());
+            const auto& vcfg = haven_engine.get_vision_encoder().get_config();
+            for (const auto& ipath : pending_repl_images) {
+                haven::EncodedVisionImage enc;
+                std::string verr;
+                if (haven_engine.get_vision_encoder().encode_image_file(ipath, enc, verr, max_soft_tokens)) {
+                    turn_encoded_imgs.push_back(std::move(enc));
+                    const auto& stored = turn_encoded_imgs.back();
+                    turn_tokens.push_back(vcfg.boi_token_id);
+                    haven::MultimodalEmbeddingSlice sl;
+                    sl.token_offset  = static_cast<int>(turn_tokens.size());
+                    sl.num_tokens    = stored.num_soft_tokens;
+                    sl.embeddings    = stored.embeddings.data();
+                    sl.bidirectional = stored.use_bidirectional_swa;
+                    turn_mm_slices.push_back(sl);
+                    turn_tokens.insert(turn_tokens.end(), static_cast<size_t>(stored.num_soft_tokens), vcfg.image_token_id);
+                    turn_tokens.push_back(vcfg.eoi_token_id);
+                } else {
+                    std::cout << "\n⚠️ Could not load image '" << ipath << "': " << verr << "\n";
+                }
+            }
+            pending_repl_images.clear();
+            auto tail = haven_engine.tokenize(user_input + "<turn|>\n<|turn>model\n", false);
+            turn_tokens.insert(turn_tokens.end(), tail.begin(), tail.end());
+        } else {
+            std::string turn_prompt = "<|turn>user\n" + user_input + "<turn|>\n<|turn>model\n";
+            turn_tokens = haven_engine.tokenize(turn_prompt, active_kv_pos == 0);
+            haven_engine.get_plugin_manager().dispatch_prompt_prefill(turn_prompt, turn_tokens);
+        }
 
         const int max_ctx = std::max(1, static_cast<int>(haven_engine.get_config().max_context_length));
         if (active_kv_pos + static_cast<int>(turn_tokens.size()) + 16 >= max_ctx) {
@@ -462,7 +676,11 @@ int main(int argc, char** argv) {
             const size_t avail = static_cast<size_t>(std::max(0, max_ctx - active_kv_pos));
             const size_t cnt = std::min(turn_tokens.size(), avail);
             if (cnt > 0) {
-                session->prefill(turn_tokens.data(), cnt, active_kv_pos, logits.data(), nullptr);
+                if (turn_mm_slices.empty()) {
+                    session->prefill(turn_tokens.data(), cnt, active_kv_pos, logits.data(), nullptr);
+                } else {
+                    session->prefill_multimodal(turn_tokens.data(), cnt, active_kv_pos, turn_mm_slices, logits.data(), nullptr);
+                }
                 active_kv_pos += static_cast<int>(cnt);
             }
         }

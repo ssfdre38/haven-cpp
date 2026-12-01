@@ -97,6 +97,7 @@ set(HAVEN_INFER_SRCS
     src/haven_flash_attention.cpp
     src/haven_chunked_prefill.cpp
     src/haven_tokenizer.cpp
+    src/haven_vision.cpp
 )
 
 if (HAVEN_ENABLE_CUDA)
@@ -274,6 +275,10 @@ target_link_libraries(test-model-intelligence PRIVATE haven_infer)
 # Single-Source Quant Spec & Unified 4-Call IHavenSession Verification Suite
 add_executable(test-lean-session tests/test_lean_session.cpp)
 target_link_libraries(test-lean-session PRIVATE haven_core)
+
+# Native Gemma 4 SigLIP Vision, Reasoning Channel & Atomic HMB Test Suite
+add_executable(test-vision-siglip tests/test_vision_siglip.cpp)
+target_link_libraries(test-vision-siglip PRIVATE haven_core)
 
 # Dynamic Zero-Bloat Microkernel Modules (Arch / Backend / Capability)
 function(haven_add_microkernel_module target_name subdir source_file)

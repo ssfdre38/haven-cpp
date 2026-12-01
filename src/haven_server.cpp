@@ -2,6 +2,7 @@
 #include "haven/haven_mlx.h"
 #include "haven/haven_cluster.h"
 #include "haven/haven_json.h"
+#include "haven/haven_reasoning.h"
 #include "haven/haven_tpu_pjrt.h"
 #include "haven/haven_tpu_gemma4.h"
 #include "haven/haven_tpu_scheduler.h"
@@ -60,6 +61,7 @@ struct TpuServerOptions {
     int max_seq_len = 2048;
     std::string libtpu_path = "";
     std::string pjrt_cache_dir = "";
+    std::string default_persona = "none"; // "none" = clean stock/in-weight identity; "aura" = Sanctuary Aura system prompt
 };
 
 class HavenMicroServer {
@@ -194,6 +196,13 @@ private:
     std::atomic<bool> tpu_scheduler_active_{false};
     std::mutex engine_mutex_;
     std::vector<uint32_t> cached_tokens_;
+    std::vector<uint64_t> cached_token_sigs_;
+    struct CachedVisionEntry {
+        uint64_t hash = 0;
+        int max_soft_tokens = 280;
+        std::shared_ptr<EncodedVisionImage> encoded;
+    };
+    std::vector<CachedVisionEntry> vision_cache_;
     bool model_loaded_;
 
     std::string current_model_name_ = "";
@@ -349,9 +358,26 @@ private:
         return std::string(buf);
     }
 
+    static uint64_t fnv1a_hash64(const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    static std::string map_gemma_role(const std::string& role) {
+        if (role == "assistant") return "model";
+        return role;
+    }
+
     bool load_model_internal(const std::string& target_path, std::string& err_out) {
         std::cout << "[HavenServer] Loading Sovereign Model into Memory: " << target_path << "...\n" << std::flush;
         cached_tokens_.clear();
+        cached_token_sigs_.clear();
+        vision_cache_.clear();
         is_mlx_active_ = false;
         tpu_scheduler_active_.store(false, std::memory_order_release);
         tpu_scheduler_.stop();
@@ -556,6 +582,8 @@ private:
                 is_mlx_active_ = true;
                 model_loaded_ = true;
                 cached_tokens_.clear();
+                cached_token_sigs_.clear();
+                vision_cache_.clear();
                 return true;
             } else {
                 return false;
@@ -669,7 +697,7 @@ private:
                     auto path = entry.path();
                     if (path.extension() == ".gguf") {
                         std::string fname = path.filename().string();
-                        if (fname.find("mmproj") != std::string::npos) continue;
+                        if (fname.starts_with("mmproj")) continue;
                         if (seen.count(fname)) continue;
                         seen.insert(fname);
 
@@ -1283,9 +1311,25 @@ private:
                 req_sp.repetition_penalty = std::clamp(static_cast<float>(v->as_double()), 1.0f, 2.0f);
             }
         }
-        bool enable_tools = true;
+        bool enable_tools = (tpu_opts_.default_persona == "aura");
+        bool enable_thinking = false;
         if (req_parsed) {
             if (const HavenJson* et = req_json.find("enable_tools"); et && et->is_bool()) enable_tools = et->as_bool();
+            if (const HavenJson* th = req_json.find("think"); th && th->is_bool()) enable_thinking = th->as_bool();
+            else if (const HavenJson* rs = req_json.find("reasoning"); rs && rs->is_bool()) enable_thinking = rs->as_bool();
+            // Defer multimodal vision requests to handle_native_chat_completions
+            if (const HavenJson* msgs = req_json.find("messages"); msgs && msgs->is_array()) {
+                for (const auto& m : msgs->as_array()) {
+                    if (!m.is_object()) continue;
+                    if (const HavenJson* c = m.find("content"); c && c->is_array()) {
+                        for (const auto& part : c->as_array()) {
+                            if (part.is_object() && part.get_string("type") == "image_url") {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (!enable_tools) tools_desc.clear();
 
@@ -1307,8 +1351,17 @@ private:
                 if (const HavenJson* msgs = req_json.find("messages"); msgs && msgs->is_array()) {
                     for (const auto& m : msgs->as_array()) {
                         if (!m.is_object()) continue;
-                        std::string role = m.get_string("role");
+                        std::string role = map_gemma_role(m.get_string("role"));
                         std::string content = m.get_string("content");
+                        if (content.empty()) {
+                            if (const HavenJson* c = m.find("content"); c && c->is_array()) {
+                                for (const auto& part : c->as_array()) {
+                                    if (part.is_object() && part.get_string("type") == "text") {
+                                        content += part.get_string("text");
+                                    }
+                                }
+                            }
+                        }
                         if (!role.empty() && !content.empty()) {
                             prompt += "<|turn>" + role + "\n" + content + "<turn|>\n";
                             if (role == "user") last_user_msg = content;
@@ -1317,7 +1370,7 @@ private:
                 }
             }
             if (prompt.empty()) {
-                if (last_user_msg.empty()) last_user_msg = "Hello Aura!";
+                if (last_user_msg.empty()) last_user_msg = "Hello!";
                 prompt = "<|turn>user\n" + last_user_msg + "<turn|>\n";
             }
             prompt += "<|turn>model\n";
@@ -1325,16 +1378,33 @@ private:
 
         bool has_system_turn = (prompt.find("<|turn>system\n") != std::string::npos);
         if (!has_system_turn && !raw_prompt_mode) {
-            std::string sys_prompt = haven::HavenEngine::get_default_system_prompt();
-            if (!tools_desc.empty()) {
-                size_t close_t = sys_prompt.rfind("<turn|>");
-                if (close_t != std::string::npos) sys_prompt.insert(close_t, "\n" + tools_desc + "\n");
-                else sys_prompt += "\n<|turn>system\n" + tools_desc + "<turn|>\n";
+            std::string sys_inner;
+            if (enable_thinking) sys_inner += "<|think|>\n";
+            if (tpu_opts_.default_persona == "aura") {
+                std::string dp = haven::HavenEngine::get_default_system_prompt();
+                const size_t s0 = dp.find("<|turn>system\n");
+                const size_t s1 = dp.rfind("<turn|>");
+                if (s0 != std::string::npos && s1 != std::string::npos && s1 > s0 + 14) {
+                    sys_inner += dp.substr(s0 + 14, s1 - (s0 + 14));
+                }
             }
-            prompt = sys_prompt + prompt;
-        } else if (has_system_turn && !tools_desc.empty()) {
-            size_t sys_close = prompt.find("<turn|>");
-            if (sys_close != std::string::npos) prompt.insert(sys_close, "\n" + tools_desc);
+            if (!tools_desc.empty()) {
+                if (!sys_inner.empty() && sys_inner.back() != '\n') sys_inner += "\n";
+                sys_inner += tools_desc;
+            }
+            if (!sys_inner.empty()) {
+                if (sys_inner != "<|think|>\n" && sys_inner.back() == '\n') sys_inner.pop_back();
+                prompt = "<|turn>system\n" + sys_inner + "<turn|>\n" + prompt;
+            }
+        } else if (has_system_turn) {
+            if (enable_thinking && prompt.find("<|think|>") == std::string::npos) {
+                size_t sys_pos = prompt.find("<|turn>system\n");
+                if (sys_pos != std::string::npos) prompt.insert(sys_pos + 14, "<|think|>\n");
+            }
+            if (!tools_desc.empty()) {
+                size_t sys_close = prompt.find("<turn|>");
+                if (sys_close != std::string::npos) prompt.insert(sys_close, "\n" + tools_desc);
+            }
         }
 
         auto tokens = haven_engine_.tokenize(prompt, true);
@@ -1366,6 +1436,27 @@ private:
             }
         }
 
+        Gemma4ReasoningParser tpu_reasoning_parser;
+        auto send_tpu_sse_delta = [&](const std::string& r_delta, const std::string& c_delta) -> bool {
+            if (!r_delta.empty()) {
+                std::string esc_r = escape_json_string(r_delta);
+                std::string chunk = "data: {\"id\":\"chatcmpl-haven-tpu\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + esc_r + "\"},\"finish_reason\":null}]}\n\n";
+                if (!send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()))) {
+                    client_disconnected = true;
+                    return false;
+                }
+            }
+            if (!c_delta.empty()) {
+                std::string esc_text = escape_json_string(c_delta);
+                std::string chunk = "data: {\"content\":\"" + esc_text + "\",\"id\":\"chatcmpl-haven-tpu\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + esc_text + "\"},\"finish_reason\":null}]}\n\n";
+                if (!send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()))) {
+                    client_disconnected = true;
+                    return false;
+                }
+            }
+            return true;
+        };
+
         bool ok = tpu_scheduler_.generate_streaming(
             treq,
             [&](uint32_t next_tok) -> bool {
@@ -1387,10 +1478,9 @@ private:
                 }
                 accumulated_response += piece;
                 if (stream) {
-                    std::string esc_text = escape_json_string(piece);
-                    std::string chunk = "data: {\"content\":\"" + esc_text + "\",\"id\":\"chatcmpl-haven-tpu\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + esc_text + "\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()))) {
-                        client_disconnected = true;
+                    std::string r_delta, c_delta;
+                    tpu_reasoning_parser.feed(piece, r_delta, c_delta);
+                    if (!send_tpu_sse_delta(r_delta, c_delta)) {
                         return false;
                     }
                 }
@@ -1409,11 +1499,17 @@ private:
 
         if (!client_disconnected) {
             if (stream) {
+                std::string r_rem, c_rem;
+                tpu_reasoning_parser.flush(r_rem, c_rem);
+                send_tpu_sse_delta(r_rem, c_rem);
                 std::string done_chunk = "data: {\"id\":\"chatcmpl-haven-tpu\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                 send_all(client_sock, done_chunk.c_str(), static_cast<int>(done_chunk.length()));
             } else {
-                std::string esc_content = escape_json_string(accumulated_response);
-                std::string json_resp = "{\"id\":\"chatcmpl-haven-tpu\",\"object\":\"chat.completion\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"content\":\"" + esc_content + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + esc_content + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(tokens.size()) + ",\"completion_tokens\":" + std::to_string(completion_token_count) + ",\"total_tokens\":" + std::to_string(tokens.size() + static_cast<size_t>(completion_token_count)) + "}}";
+                std::string reasoning_text, visible_text;
+                Gemma4ReasoningParser::split(accumulated_response, reasoning_text, visible_text);
+                std::string esc_content = escape_json_string(visible_text);
+                std::string reasoning_field = reasoning_text.empty() ? "" : (",\"reasoning_content\":\"" + escape_json_string(reasoning_text) + "\"");
+                std::string json_resp = "{\"id\":\"chatcmpl-haven-tpu\",\"object\":\"chat.completion\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"content\":\"" + esc_content + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + esc_content + "\"" + reasoning_field + "},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(tokens.size()) + ",\"completion_tokens\":" + std::to_string(completion_token_count) + ",\"total_tokens\":" + std::to_string(tokens.size() + static_cast<size_t>(completion_token_count)) + "}}";
                 send_http_response(client_sock, "200 OK", "application/json; charset=utf-8", json_resp, cors_hdr);
             }
         }
@@ -1482,10 +1578,20 @@ private:
             }
         }
 
-        bool enable_tools = true;
+        bool enable_tools = (tpu_opts_.default_persona == "aura");
+        bool enable_thinking = false;
+        int req_max_soft_tokens = 280;
         if (req_parsed) {
             if (const HavenJson* et = req_json.find("enable_tools"); et && et->is_bool()) {
                 enable_tools = et->as_bool();
+            }
+            if (const HavenJson* th = req_json.find("think"); th && th->is_bool()) {
+                enable_thinking = th->as_bool();
+            } else if (const HavenJson* rs = req_json.find("reasoning"); rs && rs->is_bool()) {
+                enable_thinking = rs->as_bool();
+            }
+            if (const HavenJson* mst = req_json.find("max_soft_tokens"); mst && mst->is_number()) {
+                req_max_soft_tokens = std::clamp(static_cast<int>(mst->as_double()), 70, 1120);
             }
         }
 
@@ -1498,6 +1604,10 @@ private:
 
         if (req_parsed) {
             auto& sp = haven_engine_.get_sampler().get_params();
+            if (tpu_opts_.default_persona == "aura") {
+                sp.enable_persona_penalties = true;
+                sp.repetition_penalty = 1.10f;
+            }
             if (const HavenJson* v = req_json.find("temperature"); v && v->is_number()) {
                 sp.temperature = std::clamp(static_cast<float>(v->as_double()), 0.0f, 2.0f);
             }
@@ -1524,19 +1634,142 @@ private:
         }
         max_tokens = std::clamp(max_tokens, 1, 8192);
 
-        std::string prompt = extract_json_string(body, "prompt");
-        const bool raw_prompt_mode = !prompt.empty();
-        if (prompt.empty()) {
-            std::string last_user_msg = "";
+        struct PromptSegment {
+            bool is_image = false;
+            std::string text;
+            std::shared_ptr<EncodedVisionImage> image;
+            uint64_t image_hash = 0;
+        };
+        std::vector<PromptSegment> segments;
+        auto push_text_seg = [&](const std::string& s) {
+            if (s.empty()) return;
+            if (!segments.empty() && !segments.back().is_image) {
+                segments.back().text += s;
+            } else {
+                PromptSegment seg;
+                seg.is_image = false;
+                seg.text = s;
+                segments.push_back(std::move(seg));
+            }
+        };
+
+        bool has_images = false;
+        bool has_system_turn = false;
+        bool system_has_think = false;
+        std::string raw_prompt = extract_json_string(body, "prompt");
+        const bool raw_prompt_mode = !raw_prompt.empty();
+
+        if (raw_prompt_mode) {
+            push_text_seg(raw_prompt);
+        } else {
             if (req_parsed) {
                 if (const HavenJson* msgs = req_json.find("messages"); msgs && msgs->is_array()) {
                     for (const auto& m : msgs->as_array()) {
                         if (!m.is_object()) continue;
-                        std::string role = m.get_string("role");
-                        std::string content = m.get_string("content");
-                        if (!role.empty() && !content.empty()) {
-                            prompt += "<|turn>" + role + "\n" + content + "<turn|>\n";
-                            if (role == "user") last_user_msg = content;
+                        std::string role = map_gemma_role(m.get_string("role"));
+                        if (role.empty()) continue;
+
+                        const HavenJson* content_node = m.find("content");
+                        if (!content_node) continue;
+
+                        if (content_node->is_string()) {
+                            const std::string& content = content_node->as_string();
+                            if (content.empty()) continue;
+                            if (role == "system") {
+                                has_system_turn = true;
+                                if (content.find("<|think|>") != std::string::npos) system_has_think = true;
+                            }
+                            push_text_seg("<|turn>" + role + "\n" + content + "<turn|>\n");
+                        } else if (content_node->is_array()) {
+                            std::vector<PromptSegment> msg_segs;
+                            for (const auto& part : content_node->as_array()) {
+                                if (!part.is_object()) continue;
+                                const std::string ptype = part.get_string("type");
+                                if (ptype == "text" || ptype == "input_text") {
+                                    const std::string txt = part.get_string("text");
+                                    if (!txt.empty()) {
+                                        PromptSegment ps;
+                                        ps.is_image = false;
+                                        ps.text = txt;
+                                        msg_segs.push_back(std::move(ps));
+                                    }
+                                } else if (ptype == "image_url" || ptype == "input_image") {
+                                    std::string url;
+                                    int soft_tok = req_max_soft_tokens;
+                                    if (const HavenJson* iu = part.find("image_url"); iu) {
+                                        if (iu->is_string()) {
+                                            url = iu->as_string();
+                                        } else if (iu->is_object()) {
+                                            url = iu->get_string("url");
+                                            const std::string detail = iu->get_string("detail");
+                                            if (detail == "low") soft_tok = 140;
+                                            else if (detail == "high") soft_tok = 560;
+                                        }
+                                    } else {
+                                        url = part.get_string("url");
+                                    }
+
+                                    if (!haven_engine_.has_vision()) {
+                                        std::string err_body = "{\"error\":{\"message\":\"Loaded model does not include an embedded Gemma 4 SigLIP vision tower. Load a single-file *-mmproj.gguf model (e.g. ava-4.5-26b-turbo-iq4xs-mmproj.gguf or gemma4.5-e4b-iq4xs-mmproj.gguf).\",\"type\":\"vision_not_supported\"}}";
+                                        send_http_response(client_sock, "400 Bad Request", "application/json; charset=utf-8", err_body, cors_hdr);
+                                        return;
+                                    }
+                                    if (tpu_onchip_active_) {
+                                        std::string err_body = "{\"error\":{\"message\":\"Multimodal image_url prefill is supported on native AVX2 CPU and native CUDA backends (not yet wired for --tpu-onchip).\",\"type\":\"vision_backend_error\"}}";
+                                        send_http_response(client_sock, "400 Bad Request", "application/json; charset=utf-8", err_body, cors_hdr);
+                                        return;
+                                    }
+
+                                    const uint64_t url_hash = fnv1a_hash64(url.data(), url.size());
+                                    std::shared_ptr<EncodedVisionImage> enc_ptr;
+                                    for (const auto& ce : vision_cache_) {
+                                        if (ce.hash == url_hash && ce.max_soft_tokens == soft_tok && ce.encoded) {
+                                            enc_ptr = ce.encoded;
+                                            break;
+                                        }
+                                    }
+                                    if (!enc_ptr) {
+                                        VisionImageRGB img_rgb;
+                                        std::string img_err;
+                                        // Security: strictly forbid local file paths over HTTP; only data:image/*;base64,... is allowed!
+                                        if (!HavenVisionEncoder::decode_data_uri_or_path(url, img_rgb, img_err, false)) {
+                                            std::string err_body = "{\"error\":{\"message\":\"Invalid image_url: " + escape_json_string(img_err) + "\",\"type\":\"invalid_image_error\"}}";
+                                            send_http_response(client_sock, "400 Bad Request", "application/json; charset=utf-8", err_body, cors_hdr);
+                                            return;
+                                        }
+                                        enc_ptr = std::make_shared<EncodedVisionImage>();
+                                        if (!haven_engine_.get_vision_encoder().encode_image(img_rgb, *enc_ptr, img_err, soft_tok)) {
+                                            std::string err_body = "{\"error\":{\"message\":\"Vision encoding failed: " + escape_json_string(img_err) + "\",\"type\":\"vision_encode_error\"}}";
+                                            send_http_response(client_sock, "500 Internal Server Error", "application/json; charset=utf-8", err_body, cors_hdr);
+                                            return;
+                                        }
+                                        std::cout << "👁️ [HavenServer] Encoded image " << enc_ptr->orig_width << "x" << enc_ptr->orig_height
+                                                  << " -> " << enc_ptr->resized_width << "x" << enc_ptr->resized_height
+                                                  << " (" << enc_ptr->num_soft_tokens << " soft tokens in "
+                                                  << static_cast<int>(enc_ptr->encode_ms) << " ms)\n" << std::flush;
+                                        if (vision_cache_.size() >= 4) vision_cache_.erase(vision_cache_.begin());
+                                        vision_cache_.push_back(CachedVisionEntry{url_hash, soft_tok, enc_ptr});
+                                    } else {
+                                        std::cout << "👁️ [HavenServer] ⚡ Vision Embedding Cache Hit (" << enc_ptr->num_soft_tokens << " soft tokens, 0 ms)\n" << std::flush;
+                                    }
+
+                                    has_images = true;
+                                    PromptSegment iseg;
+                                    iseg.is_image = true;
+                                    iseg.image = enc_ptr;
+                                    iseg.image_hash = url_hash;
+                                    msg_segs.push_back(std::move(iseg));
+                                }
+                            }
+                            if (!msg_segs.empty()) {
+                                if (role == "system") has_system_turn = true;
+                                push_text_seg("<|turn>" + role + "\n");
+                                for (auto& ms : msg_segs) {
+                                    if (ms.is_image) segments.push_back(std::move(ms));
+                                    else push_text_seg(ms.text);
+                                }
+                                push_text_seg("<turn|>\n");
+                            }
                         }
                     }
                 }
@@ -1546,45 +1779,68 @@ private:
                     size_t end_msg = body.find("}", msg_pos);
                     if (end_msg == std::string::npos) break;
                     std::string msg_chunk = body.substr(msg_pos, end_msg - msg_pos + 1);
-
-                    std::string role = extract_json_string(msg_chunk, "role");
+                    std::string role = map_gemma_role(extract_json_string(msg_chunk, "role"));
                     std::string content = extract_json_string(msg_chunk, "content");
-
                     if (!role.empty() && !content.empty()) {
-                        prompt += "<|turn>" + role + "\n" + content + "<turn|>\n";
-                        if (role == "user") last_user_msg = content;
+                        if (role == "system") {
+                            has_system_turn = true;
+                            if (content.find("<|think|>") != std::string::npos) system_has_think = true;
+                        }
+                        push_text_seg("<|turn>" + role + "\n" + content + "<turn|>\n");
                     }
                     msg_pos = end_msg + 1;
                 }
             }
 
-            if (prompt.empty()) {
-                if (last_user_msg.empty()) last_user_msg = "Hello Aura!";
-                prompt = "<|turn>user\n" + last_user_msg + "<turn|>\n";
+            if (segments.empty()) {
+                push_text_seg("<|turn>user\nHello!<turn|>\n");
             }
-            prompt += "<|turn>model\n";
+            push_text_seg("<|turn>model\n");
         }
 
-        // Compact Autonomous Native Tools & Persona Prompt Injection
+        // Opt-In Persona, Native Tools & Gemma 4 `<|think|>` System Prompt Injection
         std::string tools_desc = (enable_tools && !raw_prompt_mode)
             ? haven_engine_.get_plugin_manager().get_tools_prompt_description()
             : "";
-        bool has_system_turn = (prompt.find("<|turn>system\n") != std::string::npos);
         if (!has_system_turn && !raw_prompt_mode) {
-            std::string sys_prompt = haven::HavenEngine::get_default_system_prompt();
-            if (!tools_desc.empty()) {
-                size_t close_t = sys_prompt.rfind("<turn|>");
-                if (close_t != std::string::npos) {
-                    sys_prompt.insert(close_t, "\n" + tools_desc + "\n");
-                } else {
-                    sys_prompt += "\n<|turn>system\n" + tools_desc + "<turn|>\n";
+            std::string sys_inner;
+            if (enable_thinking) sys_inner += "<|think|>\n";
+            if (tpu_opts_.default_persona == "aura") {
+                std::string dp = haven::HavenEngine::get_default_system_prompt();
+                const size_t s0 = dp.find("<|turn>system\n");
+                const size_t s1 = dp.rfind("<turn|>");
+                if (s0 != std::string::npos && s1 != std::string::npos && s1 > s0 + 14) {
+                    sys_inner += dp.substr(s0 + 14, s1 - (s0 + 14));
                 }
             }
-            prompt = sys_prompt + prompt;
-        } else if (has_system_turn && !tools_desc.empty()) {
-            size_t sys_close = prompt.find("<turn|>");
-            if (sys_close != std::string::npos) {
-                prompt.insert(sys_close, "\n" + tools_desc);
+            if (!tools_desc.empty()) {
+                if (!sys_inner.empty() && sys_inner.back() != '\n') sys_inner += "\n";
+                sys_inner += tools_desc;
+            }
+            if (!sys_inner.empty()) {
+                if (sys_inner != "<|think|>\n" && sys_inner.back() == '\n') sys_inner.pop_back();
+                std::string sys_turn = "<|turn>system\n" + sys_inner + "<turn|>\n";
+                if (!segments.empty() && !segments.front().is_image) {
+                    segments.front().text = sys_turn + segments.front().text;
+                } else {
+                    PromptSegment sseg;
+                    sseg.is_image = false;
+                    sseg.text = std::move(sys_turn);
+                    segments.insert(segments.begin(), std::move(sseg));
+                }
+            }
+        } else if (has_system_turn && !segments.empty() && !segments.front().is_image) {
+            if (enable_thinking && !system_has_think) {
+                size_t sys_pos = segments.front().text.find("<|turn>system\n");
+                if (sys_pos != std::string::npos) {
+                    segments.front().text.insert(sys_pos + 14, "<|think|>\n");
+                }
+            }
+            if (!tools_desc.empty()) {
+                size_t sys_close = segments.front().text.find("<turn|>");
+                if (sys_close != std::string::npos) {
+                    segments.front().text.insert(sys_close, "\n" + tools_desc);
+                }
             }
         }
 
@@ -1593,25 +1849,100 @@ private:
             : (tpu_onchip_active_
                 ? std::min<int>(static_cast<int>(cfg.max_context_length), tpu_gemma4_.get_config().max_seq_len)
                 : static_cast<int>(cfg.max_context_length));
-        const size_t max_prompt_tokens = std::min<size_t>(4096, static_cast<size_t>(max_ctx > 1 ? max_ctx - 1 : 1));
-        auto tokens = haven_engine_.tokenize(prompt, true);
-        if (tokens.size() > max_prompt_tokens) {
-            tokens.erase(tokens.begin(), tokens.begin() + (tokens.size() - max_prompt_tokens));
+        const size_t max_prompt_tokens = std::min<size_t>(8192, static_cast<size_t>(max_ctx > 1 ? max_ctx - 1 : 1));
+
+        // Tokenize segments & assemble exact MultimodalEmbeddingSlice spans + 64-bit content signatures
+        std::vector<uint32_t> tokens;
+        std::vector<uint64_t> token_sigs;
+        std::vector<MultimodalEmbeddingSlice> mm_slices;
+        bool added_bos = false;
+        const auto& vcfg = haven_engine_.get_vision_encoder().get_config();
+        for (const auto& seg : segments) {
+            if (!seg.is_image) {
+                auto stoks = haven_engine_.tokenize(seg.text, !added_bos);
+                added_bos = true;
+                for (uint32_t tk : stoks) {
+                    tokens.push_back(tk);
+                    token_sigs.push_back(static_cast<uint64_t>(tk));
+                }
+            } else if (seg.image && seg.image->num_soft_tokens > 0) {
+                if (!added_bos) {
+                    tokens.push_back(haven_engine_.get_tokenizer().bos_token());
+                    token_sigs.push_back(static_cast<uint64_t>(tokens.back()));
+                    added_bos = true;
+                }
+                tokens.push_back(vcfg.boi_token_id);
+                token_sigs.push_back(static_cast<uint64_t>(vcfg.boi_token_id));
+
+                MultimodalEmbeddingSlice sl;
+                sl.token_offset  = static_cast<int>(tokens.size());
+                sl.num_tokens    = seg.image->num_soft_tokens;
+                sl.embeddings    = seg.image->embeddings.data();
+                sl.bidirectional = seg.image->use_bidirectional_swa;
+                mm_slices.push_back(sl);
+
+                for (int k = 0; k < seg.image->num_soft_tokens; ++k) {
+                    tokens.push_back(vcfg.image_token_id);
+                    const uint64_t sig = (1ULL << 63) | ((seg.image_hash ^ (static_cast<uint64_t>(k) * 0x9E3779B97F4A7C15ULL)) & 0x7FFFFFFFFFFFFFFFULL);
+                    token_sigs.push_back(sig);
+                }
+
+                tokens.push_back(vcfg.eoi_token_id);
+                token_sigs.push_back(static_cast<uint64_t>(vcfg.eoi_token_id));
+            }
         }
+        if (tokens.size() > max_prompt_tokens) {
+            const size_t drop = tokens.size() - max_prompt_tokens;
+            tokens.erase(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(drop));
+            token_sigs.erase(token_sigs.begin(), token_sigs.begin() + static_cast<std::ptrdiff_t>(drop));
+            const int D_emb = static_cast<int>(cfg.embedding_dim);
+            std::vector<MultimodalEmbeddingSlice> kept_slices;
+            for (auto sl : mm_slices) {
+                const int new_start = sl.token_offset - static_cast<int>(drop);
+                const int new_end   = sl.token_offset + sl.num_tokens - static_cast<int>(drop);
+                if (new_end <= 0) continue;
+                if (new_start < 0) {
+                    const int trim = -new_start;
+                    sl.embeddings += static_cast<size_t>(trim) * static_cast<size_t>(D_emb);
+                    sl.num_tokens -= trim;
+                    sl.token_offset = 0;
+                } else {
+                    sl.token_offset = new_start;
+                }
+                kept_slices.push_back(sl);
+            }
+            mm_slices = std::move(kept_slices);
+        }
+        (void)has_images;
 
         std::string accumulated_response = "";
         int completion_token_count = 0;
 
-        // Prefix KV Caching: Reuse already computed KV states for prefix tokens
+        // Content-Hashed KV Prefix Caching: Reuse already computed KV states for matching text AND image turns!
         size_t common_prefix = 0;
-        while (common_prefix < cached_tokens_.size() && 
-               common_prefix < tokens.size() && 
-               cached_tokens_[common_prefix] == tokens[common_prefix]) {
+        const size_t cached_len = std::min(cached_tokens_.size(), cached_token_sigs_.size());
+        while (common_prefix < cached_len &&
+               common_prefix < tokens.size() &&
+               cached_tokens_[common_prefix] == tokens[common_prefix] &&
+               cached_token_sigs_[common_prefix] == token_sigs[common_prefix]) {
             common_prefix++;
+        }
+        // Never resume mid-span inside a bidirectional image block
+        for (const auto& sl : mm_slices) {
+            if (!sl.bidirectional) continue;
+            const size_t s0 = static_cast<size_t>(sl.token_offset);
+            const size_t s1 = static_cast<size_t>(sl.token_offset + sl.num_tokens);
+            if (common_prefix > s0 && common_prefix < s1) {
+                common_prefix = s0;
+            }
         }
         // Always evaluate at least the final prompt token so logits are freshly populated
         if (common_prefix > 0 && common_prefix == tokens.size()) {
             common_prefix--;
+        }
+        if (common_prefix > 0) {
+            std::cout << "⚡ [HavenServer] KV Prefix Cache Hit: reused " << common_prefix
+                      << "/" << tokens.size() << " prompt tokens\n" << std::flush;
         }
 
         int active_pos = static_cast<int>(common_prefix);
@@ -1621,6 +1952,8 @@ private:
             } else {
                 haven_engine_.get_kv_cache().truncate(active_pos);
             }
+        } else if (cuda_native_active_ && common_prefix == 0) {
+            cuda_engine_.reset_kv_cache();
         }
 
         std::vector<float> logits(cfg.vocab_size, 0.0f);
@@ -1645,6 +1978,24 @@ private:
             return true;
         };
 
+        auto build_shifted_slices = [&](size_t off, size_t len) {
+            std::vector<MultimodalEmbeddingSlice> out;
+            const int D_emb = static_cast<int>(cfg.embedding_dim);
+            for (const auto& sl : mm_slices) {
+                const int ov0 = std::max(static_cast<int>(off), sl.token_offset);
+                const int ov1 = std::min(static_cast<int>(off + len), sl.token_offset + sl.num_tokens);
+                if (ov1 > ov0) {
+                    MultimodalEmbeddingSlice loc;
+                    loc.token_offset  = ov0 - static_cast<int>(off);
+                    loc.num_tokens    = ov1 - ov0;
+                    loc.embeddings    = sl.embeddings + static_cast<size_t>(ov0 - sl.token_offset) * static_cast<size_t>(D_emb);
+                    loc.bidirectional = sl.bidirectional;
+                    out.push_back(loc);
+                }
+            }
+            return out;
+        };
+
         bool aborted_during_prefill = false;
         size_t prefilled_count = common_prefix;
         if (cuda_native_active_) {
@@ -1653,11 +2004,17 @@ private:
             } else if (common_prefix < tokens.size() && active_pos < max_ctx) {
                 size_t max_new = static_cast<size_t>(max_ctx - active_pos);
                 size_t count = std::min(tokens.size() - common_prefix, max_new);
-                std::vector<uint32_t> suffix(tokens.begin() + common_prefix, tokens.begin() + common_prefix + count);
-                if (!cuda_engine_.forward_prefill(suffix, active_pos, logits.data(), nullptr)) {
+                std::vector<uint32_t> suffix(tokens.begin() + static_cast<std::ptrdiff_t>(common_prefix),
+                                             tokens.begin() + static_cast<std::ptrdiff_t>(common_prefix + count));
+                auto shifted = build_shifted_slices(common_prefix, count);
+                bool ok_pf = shifted.empty()
+                    ? cuda_engine_.forward_prefill(suffix, active_pos, logits.data(), nullptr)
+                    : cuda_engine_.forward_prefill_multimodal(suffix, active_pos, shifted, logits.data(), nullptr);
+                if (!ok_pf) {
                     std::string err_body = "{\"error\":{\"message\":\"Native CUDA prefill failed: " + escape_json_string(cuda_engine_.get_last_error()) + "\",\"type\":\"cuda_engine_error\"}}";
                     send_http_response(client_sock, "500 Internal Server Error", "application/json; charset=utf-8", err_body, cors_hdr);
                     cached_tokens_.clear();
+                    cached_token_sigs_.clear();
                     return;
                 }
                 active_pos += static_cast<int>(count);
@@ -1669,42 +2026,65 @@ private:
             } else if (common_prefix < tokens.size() && active_pos < max_ctx) {
                 size_t max_new = static_cast<size_t>(max_ctx - active_pos);
                 size_t count = std::min(tokens.size() - common_prefix, max_new);
-                std::vector<uint32_t> suffix(tokens.begin() + common_prefix, tokens.begin() + common_prefix + count);
+                std::vector<uint32_t> suffix(tokens.begin() + static_cast<std::ptrdiff_t>(common_prefix),
+                                             tokens.begin() + static_cast<std::ptrdiff_t>(common_prefix + count));
                 if (!tpu_gemma4_.prefill_prompt(suffix, active_pos, &logits, nullptr)) {
                     std::string err_body = "{\"error\":{\"message\":\"TPU on-chip prefill failed: " + escape_json_string(tpu_gemma4_.get_last_error()) + "\",\"type\":\"tpu_engine_error\"}}";
                     send_http_response(client_sock, "500 Internal Server Error", "application/json; charset=utf-8", err_body, cors_hdr);
                     cached_tokens_.clear();
+                    cached_token_sigs_.clear();
                     return;
                 }
                 active_pos += static_cast<int>(count);
                 prefilled_count = common_prefix + count;
             }
         } else {
-            // Chunked batched GEMM CPU prefill (256-320 token chunks stream MoE/Dense weights ONCE while keeping client-abort checks responsive!)
-            const size_t CPU_PREFILL_CHUNK = (cfg.expert_count > 0) ? 320ULL : 256ULL;
-            size_t i = common_prefix;
-            while (i < tokens.size() && active_pos < max_ctx) {
+            if (!mm_slices.empty()) {
+                // Multimodal prefill: delegate full suffix to forward_batch_multimodal so bidirectional vision spans never split across chunks!
                 if (is_client_disconnected(client_sock)) {
                     aborted_during_prefill = true;
-                    break;
+                } else if (common_prefix < tokens.size() && active_pos < max_ctx) {
+                    const size_t avail = static_cast<size_t>(max_ctx - active_pos);
+                    const size_t count = std::min(tokens.size() - common_prefix, avail);
+                    auto shifted = build_shifted_slices(common_prefix, count);
+                    haven_engine_.forward_batch_multimodal(
+                        tokens.data() + common_prefix,
+                        static_cast<int>(count),
+                        active_pos,
+                        shifted,
+                        logits.data());
+                    active_pos += static_cast<int>(count);
+                    prefilled_count = common_prefix + count;
                 }
-                const size_t avail = static_cast<size_t>(max_ctx - active_pos);
-                const size_t chunk_len = std::min({CPU_PREFILL_CHUNK, tokens.size() - i, avail});
-                const bool is_last_chunk = (i + chunk_len == tokens.size()) || (active_pos + static_cast<int>(chunk_len) == max_ctx);
-                haven_engine_.forward_batch(tokens.data() + i, static_cast<int>(chunk_len), active_pos, is_last_chunk ? logits.data() : nullptr);
-                active_pos += static_cast<int>(chunk_len);
-                i += chunk_len;
-                prefilled_count = i;
+            } else {
+                // Chunked batched GEMM CPU prefill (256-320 token chunks stream MoE/Dense weights ONCE while keeping client-abort checks responsive!)
+                const size_t CPU_PREFILL_CHUNK = (cfg.expert_count > 0) ? 320ULL : 256ULL;
+                size_t i = common_prefix;
+                while (i < tokens.size() && active_pos < max_ctx) {
+                    if (is_client_disconnected(client_sock)) {
+                        aborted_during_prefill = true;
+                        break;
+                    }
+                    const size_t avail = static_cast<size_t>(max_ctx - active_pos);
+                    const size_t chunk_len = std::min({CPU_PREFILL_CHUNK, tokens.size() - i, avail});
+                    const bool is_last_chunk = (i + chunk_len == tokens.size()) || (active_pos + static_cast<int>(chunk_len) == max_ctx);
+                    haven_engine_.forward_batch(tokens.data() + i, static_cast<int>(chunk_len), active_pos, is_last_chunk ? logits.data() : nullptr);
+                    active_pos += static_cast<int>(chunk_len);
+                    i += chunk_len;
+                    prefilled_count = i;
+                }
             }
         }
 
         if (aborted_during_prefill) {
-            cached_tokens_.assign(tokens.begin(), tokens.begin() + prefilled_count);
+            cached_tokens_.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(prefilled_count));
+            cached_token_sigs_.assign(token_sigs.begin(), token_sigs.begin() + static_cast<std::ptrdiff_t>(prefilled_count));
             if (!tpu_onchip_active_ && !cuda_native_active_) haven_engine_.get_kv_cache().truncate(active_pos);
             return;
         }
 
-        cached_tokens_ = tokens;
+        cached_tokens_.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(prefilled_count));
+        cached_token_sigs_.assign(token_sigs.begin(), token_sigs.begin() + static_cast<std::ptrdiff_t>(prefilled_count));
 
         std::vector<uint32_t> context_history;
         size_t start_h = (tokens.size() > 64) ? (tokens.size() - 64) : 0;
@@ -1726,6 +2106,31 @@ private:
             send_all(client_sock, sse_hdr.c_str(), static_cast<int>(sse_hdr.length()));
 
             bool client_disconnected = false;
+            Gemma4ReasoningParser reasoning_parser;
+            auto emit_sse_delta = [&](const std::string& r_delta, const std::string& c_delta) -> bool {
+                if (!r_delta.empty()) {
+                    std::string esc_r = escape_json_string(r_delta);
+                    std::string chunk = "data: {\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + esc_r + "\"},\"finish_reason\":null}]}\n\n";
+                    if (!send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()))) {
+                        client_disconnected = true;
+                        return false;
+                    }
+                }
+                if (!c_delta.empty()) {
+                    std::string esc_text = escape_json_string(c_delta);
+                    std::string chunk = "data: {\"content\":\"" + esc_text + "\",\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + esc_text + "\"},\"finish_reason\":null}]}\n\n";
+                    if (!send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()))) {
+                        client_disconnected = true;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto stream_safe_text = [&](const std::string& safe) -> bool {
+                std::string r_delta, c_delta;
+                reasoning_parser.feed(safe, r_delta, c_delta);
+                return emit_sse_delta(r_delta, c_delta);
+            };
             while (tool_depth <= MAX_TOOL_DEPTH && active_pos < max_ctx && !client_disconnected) {
                 std::string phase_output = "";
                 size_t stream_cursor = 0;
@@ -1785,10 +2190,7 @@ private:
                         // Stream any non-tool text strictly before the tool call tag
                         if (stream_cursor < tc_start) {
                             std::string safe = phase_output.substr(stream_cursor, tc_start - stream_cursor);
-                            std::string esc_text = escape_json_string(safe);
-                            std::string chunk = "data: {\"content\":\"" + esc_text + "\",\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + esc_text + "\"},\"finish_reason\":null}]}\n\n";
-                            if (!send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()))) {
-                                client_disconnected = true;
+                            if (!stream_safe_text(safe)) {
                                 break;
                             }
                             stream_cursor = tc_start;
@@ -1807,10 +2209,7 @@ private:
                         size_t emit_len = unstreamed.size() - hold;
                         if (emit_len > 0) {
                             std::string safe = unstreamed.substr(0, emit_len);
-                            std::string esc_text = escape_json_string(safe);
-                            std::string chunk = "data: {\"content\":\"" + esc_text + "\",\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + esc_text + "\"},\"finish_reason\":null}]}\n\n";
-                            if (!send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()))) {
-                                client_disconnected = true;
+                            if (!stream_safe_text(safe)) {
                                 break;
                             }
                             stream_cursor += emit_len;
@@ -1822,6 +2221,7 @@ private:
                         break;
                     }
                     cached_tokens_.push_back(next_tok);
+                    cached_token_sigs_.push_back(static_cast<uint64_t>(next_tok));
 
                     if (tool_call_complete) {
                         break;
@@ -1904,6 +2304,7 @@ private:
                                     active_pos += static_cast<int>(cnt);
                                     for (uint32_t tk : chunk) {
                                         cached_tokens_.push_back(tk);
+                                        cached_token_sigs_.push_back(static_cast<uint64_t>(tk));
                                         context_history.push_back(tk);
                                     }
                                 }
@@ -1917,6 +2318,7 @@ private:
                                     active_pos += static_cast<int>(cnt);
                                     for (uint32_t tk : chunk) {
                                         cached_tokens_.push_back(tk);
+                                        cached_token_sigs_.push_back(static_cast<uint64_t>(tk));
                                         context_history.push_back(tk);
                                     }
                                 }
@@ -1929,6 +2331,7 @@ private:
                                 active_pos += static_cast<int>(cnt);
                                 for (size_t ti = 0; ti < cnt; ++ti) {
                                     cached_tokens_.push_back(tool_tokens[ti]);
+                                    cached_token_sigs_.push_back(static_cast<uint64_t>(tool_tokens[ti]));
                                     context_history.push_back(tool_tokens[ti]);
                                 }
                             }
@@ -1942,9 +2345,7 @@ private:
                 // If no tool call, flush any remaining unstreamed text
                 if (stream_cursor < phase_output.length()) {
                     std::string remaining = phase_output.substr(stream_cursor);
-                    std::string esc_text = escape_json_string(remaining);
-                    std::string chunk = "data: {\"content\":\"" + esc_text + "\",\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + esc_text + "\"},\"finish_reason\":null}]}\n\n";
-                    send_all(client_sock, chunk.c_str(), static_cast<int>(chunk.length()));
+                    stream_safe_text(remaining);
                 }
                 accumulated_response += phase_output;
                 model_only_response += phase_output;
@@ -1952,6 +2353,9 @@ private:
             }
 
             if (!client_disconnected) {
+                std::string r_rem, c_rem;
+                reasoning_parser.flush(r_rem, c_rem);
+                emit_sse_delta(r_rem, c_rem);
                 std::string done_chunk = "data: {\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion.chunk\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                 send_all(client_sock, done_chunk.c_str(), static_cast<int>(done_chunk.length()));
             }
@@ -1988,6 +2392,7 @@ private:
                         break;
                     }
                     cached_tokens_.push_back(next_tok);
+                    cached_token_sigs_.push_back(static_cast<uint64_t>(next_tok));
 
                     size_t tc_start = phase_output.find("<|tool_call|>");
                     size_t tag_len = 13;
@@ -2076,6 +2481,7 @@ private:
                                     active_pos += static_cast<int>(cnt);
                                     for (uint32_t tk : chunk) {
                                         cached_tokens_.push_back(tk);
+                                        cached_token_sigs_.push_back(static_cast<uint64_t>(tk));
                                         context_history.push_back(tk);
                                     }
                                 }
@@ -2089,6 +2495,7 @@ private:
                                     active_pos += static_cast<int>(cnt);
                                     for (uint32_t tk : chunk) {
                                         cached_tokens_.push_back(tk);
+                                        cached_token_sigs_.push_back(static_cast<uint64_t>(tk));
                                         context_history.push_back(tk);
                                     }
                                 }
@@ -2101,6 +2508,7 @@ private:
                                 active_pos += static_cast<int>(cnt);
                                 for (size_t ti = 0; ti < cnt; ++ti) {
                                     cached_tokens_.push_back(tool_tokens[ti]);
+                                    cached_token_sigs_.push_back(static_cast<uint64_t>(tool_tokens[ti]));
                                     context_history.push_back(tool_tokens[ti]);
                                 }
                             }
@@ -2117,8 +2525,11 @@ private:
             }
 
             if (!client_disconnected) {
-                std::string esc_content = escape_json_string(accumulated_response);
-                std::string json_resp = "{\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"content\":\"" + esc_content + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + esc_content + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(tokens.size()) + ",\"completion_tokens\":" + std::to_string(completion_token_count) + ",\"total_tokens\":" + std::to_string(tokens.size() + static_cast<size_t>(completion_token_count)) + "}}";
+                std::string reasoning_text, visible_text;
+                Gemma4ReasoningParser::split(accumulated_response, reasoning_text, visible_text);
+                std::string esc_content = escape_json_string(visible_text);
+                std::string reasoning_field = reasoning_text.empty() ? "" : (",\"reasoning_content\":\"" + escape_json_string(reasoning_text) + "\"");
+                std::string json_resp = "{\"id\":\"chatcmpl-haven-sovereign\",\"object\":\"chat.completion\",\"model\":\"" + escape_json_string(active_model_id) + "\",\"content\":\"" + esc_content + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + esc_content + "\"" + reasoning_field + "},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(tokens.size()) + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(common_prefix) + "},\"completion_tokens\":" + std::to_string(completion_token_count) + ",\"total_tokens\":" + std::to_string(tokens.size() + static_cast<size_t>(completion_token_count)) + "}}";
 
                 send_http_response(client_sock, "200 OK", "application/json; charset=utf-8", json_resp, cors_hdr);
             }
@@ -2730,12 +3141,14 @@ private:
             bool cuda_active = false;
             bool tpu_active = false;
             bool mlx_active = false;
+            bool vision_active = false;
             int tpu_slots = 1;
             {
                 std::lock_guard<std::mutex> lock(engine_mutex_);
                 cuda_active = cuda_native_active_;
                 tpu_active = tpu_onchip_active_;
                 mlx_active = is_mlx_active_;
+                vision_active = haven_engine_.has_vision();
                 if (tpu_active) tpu_slots = tpu_gemma4_.get_config().batch_size;
             }
             std::string backend_name = cuda_active
@@ -2744,6 +3157,8 @@ private:
                     ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
                     : (mlx_active ? "apple_mlx" : "cpu_avx2"));
             std::string resp_body = "{\"status\":\"sovereign_online\",\"engine\":\"haven-cpp-v2.0\",\"backend\":\"" + backend_name
+                                  + "\",\"vision\":" + std::string(vision_active ? "true" : "false")
+                                  + ",\"persona\":\"" + escape_json_string(tpu_opts_.default_persona)
                                   + "\",\"cuda_native\":" + std::string(cuda_active ? "true" : "false")
                                   + ",\"tpu_onchip\":" + std::string(tpu_active ? "true" : "false")
                                   + ",\"tpu_batch_capacity\":" + std::to_string(tpu_slots) + ",\"gateway\":true}";
@@ -2970,6 +3385,8 @@ private:
                 }
             }
             cached_tokens_.clear();
+            cached_token_sigs_.clear();
+            vision_cache_.clear();
             std::string json = "{\"ok\":true,\"message\":\"KV Cache and conversation context reset.\"}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
@@ -3342,6 +3759,7 @@ int main(int argc, char** argv) {
                       << "  --port <port>             HTTP server port (default: 11436)\n"
                       << "  --api-key <key>           Require Authorization: Bearer <key> on API routes (or HAVEN_API_KEY)\n"
                       << "  --model <path>            GGUF or MLX model path to load\n"
+                      << "  --persona <none|aura>     Default system persona when no system message is sent (default: none)\n"
                       << "  --tpu, --tpu-onchip       Serve dense/MoE transformers on Cloud TPU (libtpu.so) or auto-fallback CUDA\n"
                       << "  --gpu, --cuda             Serve on NVIDIA CUDA GPU (native zero-compile CUDA if compiled, else PJRT)\n"
                       << "  --exact                   Exact FP32-activation math (+ FP32 KV & FP32 prefill on CUDA for 1.00000000 parity)\n"
@@ -3440,6 +3858,14 @@ int main(int argc, char** argv) {
             port = static_cast<int>(p);
         } else if (arg == "--model" && i + 1 < argc) {
             model_arg = argv[++i];
+        } else if (arg == "--persona" && i + 1 < argc) {
+            std::string p = argv[++i];
+            if (p == "aura" || p == "none" || p == "default") {
+                tpu_opts.default_persona = (p == "aura") ? "aura" : "none";
+            } else {
+                std::cerr << "[HavenServer] Invalid --persona value (expected: none | aura).\n";
+                return 1;
+            }
         } else if (arg == "--cluster-host") {
             is_worker = false;
             if (i + 1 < argc && argv[i+1][0] != '-') {

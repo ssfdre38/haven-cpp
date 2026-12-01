@@ -74,6 +74,14 @@ public:
                          float* out_last_logits,
                          uint32_t* out_next_token);
 
+    // Multimodal prompt prefill injecting projected SigLIP vision embeddings at image soft-token
+    // spans, with Pleias pad_token_id routing and Gemma 4 bidirectional SWA image masking on GPU.
+    bool forward_prefill_multimodal(const std::vector<uint32_t>& tokens,
+                                    int start_pos,
+                                    const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                                    float* out_last_logits,
+                                    uint32_t* out_next_token);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

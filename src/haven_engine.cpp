@@ -275,19 +275,32 @@ bool HavenEngine::load_model(const std::string& gguf_filepath) {
     // Discover and load sovereign plugins
     plugin_manager_.discover_plugins("plugins");
 
-    // Initialize Universal Default Persona Sampler Configuration (Single Source of Truth across CLI & Server)
-    sampler_.get_params().temperature = 0.48f;
-    sampler_.get_params().top_p = 0.90f;
-    sampler_.get_params().top_k = 40;
+    // Initialize Clean Universal Sampler Configuration (honors Gemma 4 sampling spec; persona penalties are opt-in via --persona aura)
+    sampler_.get_params().temperature = 0.6f;
+    sampler_.get_params().top_p = 0.95f;
+    sampler_.get_params().top_k = 64;
     sampler_.get_params().min_p = 0.05f;
-    sampler_.get_params().repetition_penalty = 1.15f;
-    sampler_.get_params().dry_multiplier = 0.5f;
+    sampler_.get_params().repetition_penalty = 1.0f;
+    sampler_.get_params().dry_multiplier = 0.0f;
     sampler_.get_params().dry_base = 1.75f;
     sampler_.get_params().dry_allowed_length = 2;
     sampler_.get_params().dry_penalty_last_n = 64;
+    sampler_.get_params().enable_persona_penalties = false;
 
     // Initialize cross-token lemma duplicate suppression map (e.g. ▁just vs just)
     sampler_.initialize_vocab_counterparts(loader_.get_vocabulary());
+
+    // Auto-load embedded native Gemma 4 SigLIP Vision Tower when present in single-file GGUF
+    if (vision_encoder_.load_from_gguf(loader_)) {
+        const auto& vc = vision_encoder_.get_config();
+        std::cout << "👁️ [HavenEngine] Native SigLIP Vision Tower Active ("
+                  << vc.num_layers << "L, D=" << vc.embedding_dim << "->" << vc.llm_dim
+                  << ", " << vc.num_heads << "H, " << vc.pooling_kernel_size << "x" << vc.pooling_kernel_size << " pool"
+                  << (vc.use_clipped_linears ? ", ClippableLinear" : "")
+                  << (vc.standardize ? ", standardize" : "")
+                  << (vc.use_bidirectional_swa ? ", SWA-bidir" : "")
+                  << ")\n" << std::flush;
+    }
 
     return true;
 }
@@ -1172,8 +1185,18 @@ static inline void geglu_avx2_range(float* dst, const float* gate, const float* 
 }
 
 void HavenEngine::forward_batch(const uint32_t* tokens, int n_tokens, int start_pos, float* out_last_logits, uint32_t active_cluster) {
+    static const std::vector<MultimodalEmbeddingSlice> kEmptySlices;
+    forward_batch_multimodal(tokens, n_tokens, start_pos, kEmptySlices, out_last_logits, active_cluster);
+}
+
+void HavenEngine::forward_batch_multimodal(const uint32_t* tokens,
+                                           int n_tokens,
+                                           int start_pos,
+                                           const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                                           float* out_last_logits,
+                                           uint32_t active_cluster) {
     if (!tokens || n_tokens <= 0) return;
-    if (n_tokens == 1 || tpu_offload_active_) {
+    if (mm_slices.empty() && (n_tokens == 1 || tpu_offload_active_)) {
         for (int i = 0; i < n_tokens; ++i) {
             const bool is_last = (i + 1 == n_tokens);
             forward(tokens[i], start_pos + i, is_last ? out_last_logits : nullptr, active_cluster);
@@ -1219,11 +1242,18 @@ void HavenEngine::forward_batch(const uint32_t* tokens, int n_tokens, int start_
 
     // Balanced chunking: keep MoE batches up to 320 tokens so every expert streams from DDR4 ONCE with >=16 tokens/expert,
     // and dense batches up to 256 tokens so weights stream ONCE per 256 tokens with zero tiny tail chunks!
+    // Never split a bidirectional vision span across chunks so all K/V in [span_start..span_end) are populated before SWA attention.
     const bool has_moe_model = (cfg.expert_count > 0);
     const int max_chunk = has_moe_model ? 320 : 256;
     const int n_chunks = (n_tokens + max_chunk - 1) / max_chunk;
     const int chunk_step = (n_tokens + n_chunks - 1) / n_chunks;
-    const int chunk_cap = std::min(n_tokens, chunk_step);
+    int max_bidir_span = 0;
+    for (const auto& sl : mm_slices) {
+        if (sl.bidirectional && sl.num_tokens > max_bidir_span) {
+            max_bidir_span = sl.num_tokens;
+        }
+    }
+    const int chunk_cap = std::min(n_tokens, std::max(chunk_step, max_bidir_span));
 
     std::vector<float> X(static_cast<size_t>(chunk_cap) * static_cast<size_t>(D));
     std::vector<float> norm_buf(static_cast<size_t>(chunk_cap) * static_cast<size_t>(D));
@@ -1260,17 +1290,54 @@ void HavenEngine::forward_batch(const uint32_t* tokens, int n_tokens, int start_
         moe_accum_buf.resize(static_cast<size_t>(chunk_cap) * static_cast<size_t>(D));
     }
 
-    for (int chunk_off = 0; chunk_off < n_tokens; chunk_off += chunk_step) {
-        const int S = std::min(chunk_step, n_tokens - chunk_off);
+    std::vector<const float*> chunk_mm_emb(static_cast<size_t>(chunk_cap), nullptr);
+    std::vector<int> chunk_bidir_end(static_cast<size_t>(chunk_cap), -1);
+
+    for (int chunk_off = 0; chunk_off < n_tokens; ) {
+        int S = std::min(chunk_step, n_tokens - chunk_off);
+        // Ensure no bidirectional vision span is ever split across two prefill chunks
+        if (!mm_slices.empty()) {
+            for (const auto& sl : mm_slices) {
+                if (!sl.bidirectional || sl.num_tokens <= 0) continue;
+                const int sl_start = sl.token_offset;
+                const int sl_end   = sl.token_offset + sl.num_tokens;
+                if (sl_start == chunk_off && sl_end > chunk_off + S) {
+                    S = std::min(n_tokens - chunk_off, sl.num_tokens);
+                } else if (sl_start > chunk_off && sl_start < chunk_off + S && sl_end > chunk_off + S) {
+                    S = sl_start - chunk_off;
+                }
+            }
+        }
         const int chunk_start_pos = start_pos + chunk_off;
         const bool is_last_chunk = (chunk_off + S == n_tokens);
 
-        // 1. Batched Token Embedding Lookup
+        std::fill(chunk_mm_emb.begin(), chunk_mm_emb.begin() + S, nullptr);
+        std::fill(chunk_bidir_end.begin(), chunk_bidir_end.begin() + S, -1);
+        for (const auto& sl : mm_slices) {
+            if (!sl.embeddings || sl.num_tokens <= 0) continue;
+            const int ov_start = std::max(chunk_off, sl.token_offset);
+            const int ov_end   = std::min(chunk_off + S, sl.token_offset + sl.num_tokens);
+            const int abs_end  = start_pos + sl.token_offset + sl.num_tokens;
+            for (int ti = ov_start; ti < ov_end; ++ti) {
+                const int local_t = ti - chunk_off;
+                const int sl_idx  = ti - sl.token_offset;
+                chunk_mm_emb[static_cast<size_t>(local_t)] = sl.embeddings + static_cast<size_t>(sl_idx) * static_cast<size_t>(D);
+                if (sl.bidirectional) {
+                    chunk_bidir_end[static_cast<size_t>(local_t)] = abs_end;
+                }
+            }
+        }
+
+        // 1. Batched Token Embedding Lookup (+ Direct Projected SigLIP Vision Embedding Injection)
         const float emb_scale = cfg.is_gemma ? static_cast<float>(std::sqrt(static_cast<double>(D))) : 1.0f;
         #pragma omp parallel for if(S >= 8) schedule(static)
         for (int t = 0; t < S; ++t) {
-            const uint32_t tok = tokens[chunk_off + t];
             float* xt = X.data() + static_cast<size_t>(t) * static_cast<size_t>(D);
+            if (const float* mm_vec = chunk_mm_emb[static_cast<size_t>(t)]) {
+                std::memcpy(xt, mm_vec, static_cast<size_t>(D) * sizeof(float));
+                continue;
+            }
+            const uint32_t tok = tokens[chunk_off + t];
             if (token_embd_tensor_ && tok < cfg.vocab_size) {
                 Avx2Math::dequantize_row(xt, *token_embd_tensor_, static_cast<int>(tok), D);
                 if (cfg.is_gemma) {
@@ -1282,11 +1349,15 @@ void HavenEngine::forward_batch(const uint32_t* tokens, int n_tokens, int start_
         }
 
         // 1a-2. Batched Pleias Per-Layer Embeddings + Batched BF16 Projection
+        // Official Gemma 4 multimodal rule: image soft-token slots use pad_token_id for per_layer_token_embd,
+        // while per_layer_model_proj projects the merged X (including injected image embeddings)!
         if (has_pleias_branch) {
             const float tok_scale = 16.0f;
             #pragma omp parallel for if(S >= 4) schedule(static)
             for (int t = 0; t < S; ++t) {
-                const uint32_t tok = tokens[chunk_off + t];
+                const uint32_t tok = (chunk_mm_emb[static_cast<size_t>(t)] != nullptr)
+                    ? cfg.pad_token_id
+                    : tokens[chunk_off + t];
                 float* pe = pl_emb_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(pleias_total);
                 if (tok < cfg.vocab_size) {
                     Avx2Math::dequantize_row(pe, *per_layer_token_embd_tensor_, static_cast<int>(tok), pleias_total);
@@ -1515,8 +1586,13 @@ void HavenEngine::forward_batch(const uint32_t* tokens, int n_tokens, int start_
                 const int t = th / num_heads_i;
                 const int h = th % num_heads_i;
                 const int cur_pos = std::clamp(chunk_start_pos + t, 0, max_ctx - 1);
-                const int seq_len = std::min({cur_pos + 1, max_ctx, static_cast<int>(max_safe_positions)});
-                const int s_start = is_swa ? std::max(0, seq_len - swa_win) : 0;
+                int attend_end = cur_pos + 1;
+                if (is_swa && chunk_bidir_end[static_cast<size_t>(t)] > attend_end) {
+                    // Gemma 4 use_bidirectional_attention="vision": AND(sliding_window, OR(causal, blockwise)) on SWA layers only
+                    attend_end = std::min(chunk_bidir_end[static_cast<size_t>(t)], cur_pos + swa_win);
+                }
+                const int seq_len = std::min({attend_end, max_ctx, static_cast<int>(max_safe_positions)});
+                const int s_start = is_swa ? std::max(0, cur_pos - swa_win + 1) : 0;
 
                 const float* q_h = q_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(q_dim) + static_cast<size_t>(h) * static_cast<size_t>(actual_head_dim);
                 const uint32_t kv_head_idx = std::min(static_cast<uint32_t>(h / gqa_ratio), std::max(1u, layer_n_kv_heads) - 1);
@@ -2005,6 +2081,7 @@ void HavenEngine::forward_batch(const uint32_t* tokens, int n_tokens, int start_
                 }
             }
         }
+        chunk_off += S;
     }
 }
 

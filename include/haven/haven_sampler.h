@@ -11,16 +11,17 @@
 namespace haven {
 
 struct SamplerParams {
-    float temperature = 0.48f;
+    float temperature = 0.6f;
     float min_p = 0.05f;
-    float top_p = 0.90f;
-    int   top_k = 40;
-    float repetition_penalty = 1.08f;
+    float top_p = 0.95f;
+    int   top_k = 64;
+    float repetition_penalty = 1.0f;
     float persona_fidelity_strength = 0.0f;
-    float dry_multiplier = 0.8f;
+    float dry_multiplier = 0.0f;
     float dry_base = 1.75f;
     int   dry_allowed_length = 2;
     int   dry_penalty_last_n = 256;
+    bool  enable_persona_penalties = false; // Opt-in Aura anti-stage-direction/stutter penalties (off by default to preserve digits, *, -, code, & thinking!)
 };
 
 class PersonaSampler {

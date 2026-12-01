@@ -15,6 +15,7 @@
 #include "haven_flash_attention.h"
 #include "haven_chunked_prefill.h"
 #include "haven_tokenizer.h"
+#include "haven_vision.h"
 #include "haven_plugin_manager.h"
 #include "haven_mcp.h"
 #include "haven_topology.h"
@@ -108,6 +109,21 @@ public:
     // Populates KV cache for positions [start_pos .. start_pos + n_tokens - 1] and optionally writes
     // the final token's logits into out_last_logits.
     void forward_batch(const uint32_t* tokens, int n_tokens, int start_pos, float* out_last_logits = nullptr, uint32_t active_cluster = 0);
+
+    // Executes batched multimodal prompt prefill, injecting projected SigLIP visual embeddings directly
+    // at image soft-token spans, using pad_token_id for Pleias token-identity embeddings, and applying
+    // Gemma 4 bidirectional SWA attention within image spans (while keeping global layers strictly causal).
+    void forward_batch_multimodal(const uint32_t* tokens,
+                                  int n_tokens,
+                                  int start_pos,
+                                  const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                                  float* out_last_logits = nullptr,
+                                  uint32_t active_cluster = 0);
+
+    // Native Single-File SigLIP Vision Tower Accessors
+    bool has_vision() const { return vision_encoder_.is_loaded(); }
+    const HavenVisionEncoder& get_vision_encoder() const { return vision_encoder_; }
+    HavenVisionEncoder& get_vision_encoder() { return vision_encoder_; }
 
     // Prunes stale cache entries across all layers and returns total pruned tokens
     size_t prune_kv_cache();
@@ -233,6 +249,7 @@ public:
 private:
     GgufLoader loader_;
     HavenTokenizer tokenizer_;
+    HavenVisionEncoder vision_encoder_;
     PluginManager plugin_manager_;
     McpManager mcp_manager_;
     MemoryAttentionEngine memory_engine_;

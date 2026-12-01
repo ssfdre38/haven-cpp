@@ -211,6 +211,17 @@ struct ModelConfig {
     uint32_t unk_token_id = 3;
     bool     has_add_space_prefix = false;
     bool     add_space_prefix = true;
+
+    // Native Gemma 4 SigLIP Vision Encoder Metadata (parsed from *.vision.* GGUF keys)
+    uint32_t vision_num_layers = 0;
+    uint32_t vision_embedding_dim = 0;
+    uint32_t vision_hidden_dim = 0;
+    uint32_t vision_num_heads = 0;
+    uint32_t vision_patch_size = 16;
+    uint32_t vision_num_channels = 3;
+    uint32_t vision_pooling_kernel_size = 3;
+    float    vision_rms_norm_eps = 1e-6f;
+    float    vision_rope_theta = 100.0f;
 };
 
 } // namespace haven

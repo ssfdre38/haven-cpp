@@ -37,6 +37,8 @@ void PersonaSampler::initialize_vocab_counterparts(const std::vector<std::string
             return tok == "<pad>" || tok == "<eos>" || tok == "<bos>" || tok == "<unk>" ||
                    tok == "<s>" || tok == "</s>" ||
                    tok == "<|turn>" || tok == "<turn|>" || tok == "<|turn|>" ||
+                   tok == "<|think|>" || tok == "<|channel>" || tok == "<channel|>" ||
+                   tok == "<|image>" || tok == "<|image|>" || tok == "<image|>" ||
                    tok == "<start_of_turn>" || tok == "<end_of_turn>" || tok == "</end_of_turn>" ||
                    tok == "<|begin_of_text|>" || tok == "<|end_of_text|>" || tok == "<|eot_id|>" ||
                    tok == "<|start_header_id|>" || tok == "<|end_header_id|>" ||
@@ -150,8 +152,8 @@ uint32_t PersonaSampler::sample(
         }
     }
 
-    // 2. Intelligent N-Gram & Anti-Stutter Filtering (DRY)
-    if (!recent_tokens.empty()) {
+    // 2. Opt-In Aura Companion Anti-Stutter & Stage-Direction Penalties (disabled by default to preserve digits like 100/110, *, -, code, & thinking)
+    if (params_.enable_persona_penalties && !recent_tokens.empty()) {
         const size_t n_tokens = recent_tokens.size();
         uint32_t last_token = recent_tokens.back();
 

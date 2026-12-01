@@ -73,6 +73,38 @@ public:
         return true;
     }
 
+    bool prefill_multimodal(const uint32_t* tokens,
+                            size_t count,
+                            int start_pos,
+                            const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                            float* out_last_logits,
+                            uint32_t* out_next_token) override {
+        if (!initialized_ || !host_) {
+            last_error_ = "Avx2CpuSession not initialized";
+            return false;
+        }
+        if (count == 0) return true;
+        if (!tokens) {
+            last_error_ = "Avx2CpuSession::prefill_multimodal received null tokens pointer with count > 0";
+            return false;
+        }
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        const size_t vocab = host_->get_config().vocab_size;
+        float* target_logits = out_last_logits;
+        if (!target_logits && out_next_token && vocab > 0) {
+            scratch_logits_.resize(vocab);
+            target_logits = scratch_logits_.data();
+        }
+        host_->forward_batch_multimodal(tokens, static_cast<int>(count), start_pos, mm_slices, target_logits);
+        if (out_next_token && target_logits && vocab > 0) {
+            *out_next_token = host_argmax(target_logits, vocab);
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        metrics_.last_prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return true;
+    }
+
     bool decode_step(uint32_t token,
                      int pos,
                      float* out_logits,
@@ -174,6 +206,28 @@ public:
         }
         std::vector<uint32_t> vec(tokens, tokens + count);
         bool ok = cuda_.forward_prefill(vec, start_pos, out_last_logits, out_next_token);
+        if (!ok) last_error_ = cuda_.get_last_error();
+        metrics_.last_prefill_ms = cuda_.get_metrics().last_prefill_ms;
+        return ok;
+    }
+
+    bool prefill_multimodal(const uint32_t* tokens,
+                            size_t count,
+                            int start_pos,
+                            const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                            float* out_last_logits,
+                            uint32_t* out_next_token) override {
+        if (!cuda_.is_initialized()) {
+            last_error_ = "CudaNativeSession not initialized";
+            return false;
+        }
+        if (count == 0) return true;
+        if (!tokens) {
+            last_error_ = "CudaNativeSession::prefill_multimodal received null tokens pointer with count > 0";
+            return false;
+        }
+        std::vector<uint32_t> vec(tokens, tokens + count);
+        bool ok = cuda_.forward_prefill_multimodal(vec, start_pos, mm_slices, out_last_logits, out_next_token);
         if (!ok) last_error_ = cuda_.get_last_error();
         metrics_.last_prefill_ms = cuda_.get_metrics().last_prefill_ms;
         return ok;
