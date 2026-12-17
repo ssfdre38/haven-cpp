@@ -92,6 +92,8 @@ public:
 
     // Sets dynamic YaRN context scale (e.g. 4.0x -> 32k context)
     void set_yarn_context_scale(float scale);
+    const YaRNScaler& get_yarn_scaler() const { return yarn_scaler_; }
+    YaRNScaler& get_yarn_scaler() { return yarn_scaler_; }
 
     // Drafts candidate tokens using Multi-Token Speculation
     SpeculativeCandidate draft_speculative_tokens(const std::vector<uint32_t>& context);
@@ -231,7 +233,15 @@ public:
 
     PluginManager& get_plugin_manager() { return plugin_manager_; }
     const PluginManager& get_plugin_manager() const { return plugin_manager_; }
-    size_t discover_plugins(const std::string& dir = "plugins") { return plugin_manager_.discover_plugins(dir); }
+    void set_plugins_enabled(bool enabled) {
+        plugins_enabled_ = enabled;
+        plugin_manager_.set_mcp_manager(enabled ? &mcp_manager_ : nullptr);
+    }
+    bool are_plugins_enabled() const { return plugins_enabled_; }
+    size_t discover_plugins(const std::string& dir = "plugins") {
+        if (!plugins_enabled_) return 0;
+        return plugin_manager_.discover_plugins(dir);
+    }
 
     McpManager& get_mcp_manager() { return mcp_manager_; }
     const McpManager& get_mcp_manager() const { return mcp_manager_; }
@@ -252,6 +262,7 @@ private:
     HavenVisionEncoder vision_encoder_;
     PluginManager plugin_manager_;
     McpManager mcp_manager_;
+    bool plugins_enabled_ = true;
     MemoryAttentionEngine memory_engine_;
     StructuredKnowledgeStore knowledge_store_;
     AttentionTelemetryEngine telemetry_engine_;

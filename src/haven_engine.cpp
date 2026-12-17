@@ -272,8 +272,10 @@ bool HavenEngine::load_model(const std::string& gguf_filepath) {
         memory_engine_.save_to_json(mem_path);
     }
 
-    // Discover and load sovereign plugins
-    plugin_manager_.discover_plugins("plugins");
+    // Discover and load sovereign plugins (skipped in sandbox / --no-plugins mode)
+    if (plugins_enabled_) {
+        plugin_manager_.discover_plugins("plugins");
+    }
 
     // Initialize Clean Universal Sampler Configuration (honors Gemma 4 sampling spec; persona penalties are opt-in via --persona aura)
     sampler_.get_params().temperature = 0.6f;

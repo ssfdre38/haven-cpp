@@ -62,6 +62,10 @@ struct TpuServerOptions {
     std::string libtpu_path = "";
     std::string pjrt_cache_dir = "";
     std::string default_persona = "none"; // "none" = clean stock/in-weight identity; "aura" = Sanctuary Aura system prompt
+    std::string hmb_path = ""; // Optional shared 64-bit HMB vault path (default: wwwroot/aura_vault.hmb)
+    bool disable_plugins = false; // --no-plugins / --sandbox: skip DLL plugin discovery & hard-block tool/MCP execution
+    bool disable_cluster = false; // --no-cluster / --sandbox: disable cluster transport socket
+    std::vector<std::string> allowed_origins;
 };
 
 class HavenMicroServer {
@@ -83,40 +87,88 @@ public:
         WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
         // Initialize 64-bit Haven Memory Bank (.hmb)
-        std::string hmb_path = "wwwroot/aura_vault.hmb";
+        hmb_vault_path_ = tpu_opts_.hmb_path;
+        if (hmb_vault_path_.empty()) {
+            if (const char* env_hmb = std::getenv("HAVEN_HMB_PATH"); env_hmb && *env_hmb) {
+                hmb_vault_path_ = env_hmb;
+            }
+        }
+        if (hmb_vault_path_.empty()) {
+            hmb_vault_path_ = "wwwroot/aura_vault.hmb";
+        }
         std::string json_path = "wwwroot/memories.json";
 
-        if (std::filesystem::exists(hmb_path)) {
-            haven_engine_.load_memories(hmb_path);
+        if (std::filesystem::exists(hmb_vault_path_)) {
+            haven_engine_.load_memories(hmb_vault_path_);
+            std::cout << "[HavenServer] Loaded 64-bit HMB Vault: " << hmb_vault_path_ << "\n" << std::flush;
         } else if (std::filesystem::exists(json_path)) {
-            std::cout << "[HavenServer] Migrating memories.json -> 64-bit Haven Memory Bank (" << hmb_path << ")...\n" << std::flush;
+            std::cout << "[HavenServer] Migrating memories.json -> 64-bit Haven Memory Bank (" << hmb_vault_path_ << ")...\n" << std::flush;
             haven_engine_.load_memories(json_path);
-            haven_engine_.save_memories(hmb_path);
+            haven_engine_.save_memories(hmb_vault_path_);
         } else {
             haven_engine_.get_memory_engine().initialize_sovereign_anchors();
-            haven_engine_.save_memories(hmb_path);
+            haven_engine_.save_memories(hmb_vault_path_);
             haven_engine_.save_memories(json_path);
         }
 
         std::string path_to_load = model_path;
-        if (path_to_load.empty()) {
-            if (std::filesystem::exists("C:\\Users\\admin\\gemma4-turbo-family\\haven-chat-v5.0.gguf")) {
-                path_to_load = "C:\\Users\\admin\\gemma4-turbo-family\\haven-chat-v5.0.gguf";
+        load_persona();
+        load_custom_personas();
+        load_model_dirs();
+        load_runtime_settings();
+        if (tpu_opts_.default_persona == "aura") {
+            apply_aura_persona_defaults();
+            suppress_markdown_asterisks_ = true;
+            default_enable_tools_ = !tpu_opts_.disable_plugins;
+        }
+        if (tpu_opts_.disable_plugins) {
+            haven_engine_.set_plugins_enabled(false);
+            default_enable_tools_ = false;
+            std::cout << "[HavenServer] Sandbox mode: sovereign plugins & tool execution disabled (--no-plugins).\n" << std::flush;
+        }
+        if (path_to_load.empty() && !saved_model_path_.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(saved_model_path_, ec) && !std::filesystem::is_directory(saved_model_path_, ec)) {
+                path_to_load = saved_model_path_;
             }
+        }
+        if (path_to_load.empty()) {
+            static constexpr const char* kDefaultModelCandidates[] = {
+                "C:\\Users\\admin\\gemma4-turbo-family\\gemma4.5-e4b-iq4xs.gguf",
+                "C:\\Users\\admin\\gemma4-turbo-family\\gemma-4-12B-it-IQ4_XS.gguf",
+                "C:\\Users\\admin\\gemma4-turbo-family\\haven-chat-v5.0.gguf"
+            };
+            std::error_code ec;
+            for (const char* cand : kDefaultModelCandidates) {
+                if (std::filesystem::exists(cand, ec)) {
+                    path_to_load = cand;
+                    break;
+                }
+            }
+        }
+        if (tpu_opts_.exact_math) {
+            saved_exact_mask_ = HavenEngine::EXACT_ALL;
+            haven_engine_.set_exact_math(true);
         }
         if (!path_to_load.empty()) {
             std::string err;
             load_model_internal(path_to_load, err);
         }
-        load_persona();
-        load_model_dirs();
 
-        if (is_cluster_worker) {
+        if (tpu_opts_.disable_cluster) {
+            std::cout << "[HavenServer] Cluster transport disabled (--no-cluster).\n" << std::flush;
+        } else if (is_cluster_worker) {
             uint16_t worker_port = cluster_port != 0 ? cluster_port : (uint16_t)(port_ + 3);
+            if (cluster_port == 0 && worker_port == 11440) {
+                worker_port = 11443; // Avoid colliding with haven-voice-server's default port (11440)
+            }
             uint32_t n_id = cluster_node_id != 0 ? cluster_node_id : 1;
             cluster_node_.init_worker_with_token(n_id, worker_port, cluster_join_target, cluster_port, cluster_token);
         } else {
             uint16_t coord_port = cluster_port != 0 ? cluster_port : (uint16_t)(port_ + 2);
+            if (cluster_port == 0 && coord_port == 11440) {
+                coord_port = 11442; // Avoid colliding with haven-voice-server's default port (11440)
+            }
             // Zero-trust default: always enforce a 256-bit pairing token on the cluster coordinator
             std::string active_token = cluster_token.empty()
                 ? HavenSecurity::generate_cluster_token()
@@ -172,6 +224,7 @@ private:
     std::string bind_host_;
     std::string api_key_;
     TpuServerOptions tpu_opts_;
+    std::string hmb_vault_path_ = "wwwroot/aura_vault.hmb";
 #ifdef _WIN32
     SOCKET server_fd_ = INVALID_SOCKET;
 #else
@@ -207,6 +260,31 @@ private:
 
     std::string current_model_name_ = "";
     std::string current_model_path_ = "";
+    std::string saved_model_path_ = "";
+    std::string active_persona_id_ = "";
+    struct CustomPersonaProfile {
+        std::string id;
+        std::string name;
+        std::string badge;
+        std::string system_prompt;
+        std::string greeting;
+        bool think = false;
+        bool enable_tools = false;
+        bool suppress_asterisks = false;
+    };
+    std::vector<CustomPersonaProfile> custom_personas_;
+    int64_t sampler_seed_ = -1;
+    uint32_t saved_exact_mask_ = HavenEngine::EXACT_NONE;
+    bool saved_speculative_enabled_ = false;
+    float saved_yarn_scale_ = 1.0f;
+    float saved_kv_pruning_threshold_ = 0.035f;
+    bool suppress_markdown_asterisks_ = false;
+    bool default_think_ = false;
+    bool default_enable_tools_ = false;
+    int default_max_tokens_ = 512;
+    int default_max_soft_tokens_ = 280;
+    bool inject_vault_memories_ = false;
+    bool user_settings_loaded_ = false;
     std::vector<std::string> model_search_dirs_ = {
         "C:\\Users\\admin\\gemma4-turbo-family",
         "models",
@@ -291,6 +369,32 @@ private:
         return first_val;
     }
 
+    static std::string normalize_dir_key(const std::string& p) {
+        std::error_code ec;
+        std::filesystem::path raw(p);
+        std::filesystem::path can = std::filesystem::weakly_canonical(raw, ec);
+        std::string s = (ec ? raw.lexically_normal().string() : can.string());
+        while (s.size() > 1 && (s.back() == '\\' || s.back() == '/') &&
+               !(s.size() == 3 && s[1] == ':')) {
+            s.pop_back();
+        }
+#ifdef _WIN32
+        std::replace(s.begin(), s.end(), '/', '\\');
+        s = to_lower_ascii(s);
+#endif
+        return s;
+    }
+
+    static bool paths_refer_same_dir(const std::string& a, const std::string& b) {
+        if (a == b) return true;
+        std::error_code ec1, ec2;
+        if (std::filesystem::exists(a, ec1) && std::filesystem::exists(b, ec2)) {
+            std::error_code ec3;
+            if (std::filesystem::equivalent(a, b, ec3) && !ec3) return true;
+        }
+        return normalize_dir_key(a) == normalize_dir_key(b);
+    }
+
     static bool is_loopback_host_header(const std::string& host_hdr) {
         if (host_hdr.empty()) return true; // HTTP/1.0 health checks
         std::string h = to_lower_ascii(host_hdr);
@@ -302,34 +406,126 @@ private:
         return (hostname == "127.0.0.1" || hostname == "localhost");
     }
 
-    static bool is_trusted_origin(const std::string& origin, int expected_port) {
+    bool is_host_header_allowed(const std::string& host_hdr) const {
+        const std::string bind_l = to_lower_ascii(bind_host_);
+        if (bind_l == "127.0.0.1" || bind_l == "localhost") {
+            return is_loopback_host_header(host_hdr);
+        }
+        if (host_hdr.empty()) return true;
+        for (unsigned char c : host_hdr) {
+            if (c <= 0x20 || c == '/' || c == '\\' || c == '@') return false;
+        }
+        if (bind_l == "0.0.0.0" || bind_l == "*") return true;
+        std::string h = to_lower_ascii(host_hdr);
+        std::string hostname = h;
+        if (h.starts_with("[")) {
+            size_t rb = h.find(']');
+            if (rb == std::string::npos) return false;
+            hostname = h.substr(1, rb - 1);
+        } else {
+            size_t colon = h.find(':');
+            if (colon != std::string::npos) hostname = h.substr(0, colon);
+        }
+        return hostname == bind_l || is_loopback_host_header(host_hdr);
+    }
+
+    bool is_trusted_origin(const std::string& origin, const std::string& host_hdr = "") const {
         if (origin.empty()) return true;
-        std::string o = to_lower_ascii(origin);
-        const std::string port_str = std::to_string(expected_port);
+        const std::string o = to_lower_ascii(origin);
+        const std::string port_str = std::to_string(port_);
         auto check_prefix = [&](const char* prefix, bool is_https) -> bool {
             size_t plen = std::strlen(prefix);
             if (o.size() < plen || o.compare(0, plen, prefix) != 0) return false;
             if (o.size() == plen) {
-                return (!is_https && expected_port == 80) || (is_https && expected_port == 443);
+                return (!is_https && port_ == 80) || (is_https && port_ == 443);
             }
             if (o[plen] == ':') {
                 return o.compare(plen + 1, std::string::npos, port_str) == 0;
             }
             return false;
         };
-        return check_prefix("http://127.0.0.1", false) ||
-               check_prefix("https://127.0.0.1", true) ||
-               check_prefix("http://localhost", false) ||
-               check_prefix("https://localhost", true) ||
-               check_prefix("http://[::1]", false) ||
-               check_prefix("https://[::1]", true);
+        if (check_prefix("http://127.0.0.1", false) ||
+            check_prefix("https://127.0.0.1", true) ||
+            check_prefix("http://localhost", false) ||
+            check_prefix("https://localhost", true) ||
+            check_prefix("http://[::1]", false) ||
+            check_prefix("https://[::1]", true)) {
+            return true;
+        }
+        for (const auto& allowed : tpu_opts_.allowed_origins) {
+            if (!allowed.empty() && o == to_lower_ascii(allowed)) return true;
+        }
+        // When explicitly bound non-loopback (e.g., NetBird IP or 0.0.0.0), permit strict same-origin only.
+        const std::string bind_l = to_lower_ascii(bind_host_);
+        if (bind_l != "127.0.0.1" && bind_l != "localhost" && bind_l != "::1" && !host_hdr.empty() &&
+            is_host_header_allowed(host_hdr)) {
+            std::string auth;
+            bool is_https = false;
+            if (o.starts_with("http://")) auth = o.substr(7);
+            else if (o.starts_with("https://")) { auth = o.substr(8); is_https = true; }
+            else return false;
+            if (auth.find_first_of("/?#\\@ ") != std::string::npos) return false;
+            const std::string h = to_lower_ascii(host_hdr);
+            if (auth == h) return true;
+            if (h.find(':') == std::string::npos &&
+                auth == (h + ":" + std::to_string(is_https ? 443 : 80))) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    std::string build_cors_headers(const std::string& origin) const {
-        if (!origin.empty() && is_trusted_origin(origin, port_)) {
+    std::string build_cors_headers(const std::string& origin, const std::string& host_hdr = "") const {
+        if (!origin.empty() && is_trusted_origin(origin, host_hdr)) {
             return "Access-Control-Allow-Origin: " + origin + "\r\nVary: Origin\r\n";
         }
         return "";
+    }
+
+    static bool is_api_endpoint_path(const std::string& p) {
+        return p.starts_with("/api/") ||
+               p.starts_with("/v1/") ||
+               p == "/completion" ||
+               p == "/props" || p.starts_with("/props?") ||
+               p == "/slots" || p.starts_with("/slots?");
+    }
+
+    bool validate_http_access(socket_t sock, const std::string& method, const std::string& path,
+                              const std::string& host_hdr, const std::string& origin_hdr,
+                              const std::string& auth_hdr, const std::string& cors_hdr) const {
+        if (!is_host_header_allowed(host_hdr)) {
+            send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
+                               "{\"ok\":false,\"error\":\"Forbidden Host header\"}");
+            close_socket(sock);
+            return false;
+        }
+        const bool api_route = is_api_endpoint_path(path);
+        if (method != "OPTIONS" && api_route && !origin_hdr.empty() && !is_trusted_origin(origin_hdr, host_hdr)) {
+            send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
+                               "{\"ok\":false,\"error\":\"Cross-origin API access blocked\"}");
+            close_socket(sock);
+            return false;
+        }
+        if (method != "OPTIONS" && api_route && !api_key_.empty()) {
+            bool auth_ok = false;
+            if (auth_hdr.size() > 7 && to_lower_ascii(auth_hdr.substr(0, 7)) == "bearer ") {
+                auth_ok = HavenSecurity::constant_time_verify(auth_hdr.substr(7), api_key_);
+            }
+            if (!auth_ok) {
+                std::string unauth_body = "{\"ok\":false,\"error\":\"Unauthorized: valid Bearer token required\"}";
+                std::string resp = "HTTP/1.1 401 Unauthorized\r\n"
+                                   "Content-Type: application/json; charset=utf-8\r\n"
+                                   "WWW-Authenticate: Bearer\r\n"
+                                   + cors_hdr +
+                                   "Connection: close\r\n"
+                                   "Content-Length: " + std::to_string(unauth_body.length()) + "\r\n\r\n"
+                                   + unauth_body;
+                send_all(sock, resp.c_str(), static_cast<int>(resp.length()));
+                close_socket(sock);
+                return false;
+            }
+        }
+        return true;
     }
 
     static void send_http_response(socket_t sock, const std::string& status, const std::string& content_type,
@@ -414,35 +610,39 @@ private:
             }
         }
 
+        const SamplerParams preserved_sampler = haven_engine_.get_sampler().get_params();
         if (!haven_engine_.load_model(target_path)) {
             err_out = "Failed to load GGUF file: " + target_path;
             model_loaded_ = false;
             return false;
         }
+        haven_engine_.set_exact_projection_mask(saved_exact_mask_);
         if (tpu_opts_.exact_math) {
             haven_engine_.set_exact_math(true);
         }
+        haven_engine_.set_yarn_context_scale(saved_yarn_scale_);
+        haven_engine_.set_speculative_enabled(saved_speculative_enabled_);
+        haven_engine_.get_kv_cache().set_pruning_threshold(saved_kv_pruning_threshold_);
 
         current_model_path_ = target_path;
         current_model_name_ = std::filesystem::path(target_path).filename().string();
         model_loaded_ = true;
         std::cout << "[HavenServer] ✓ Sovereign Model Loaded in-process (" << current_model_name_ << ")! Standalone generation active.\n" << std::flush;
 
-        // Optimal default hyperparameters for Sovereign Persona (configured before TPU scheduler snapshot!)
-        haven_engine_.get_sampler().get_params().temperature = 0.48f;
-        haven_engine_.get_sampler().get_params().top_p = 0.90f;
-        haven_engine_.get_sampler().get_params().top_k = 40;
-        haven_engine_.get_sampler().get_params().min_p = 0.05f;
-        haven_engine_.get_sampler().get_params().repetition_penalty = 1.08f;
-
-        // Suppress loose asterisks for clean, grounded spoken conversation
-        auto& tokenizer = haven_engine_.get_tokenizer();
-        for (const std::string& ast : {"*", " *", "**", " **", "***"}) {
-            auto toks = tokenizer.encode(ast, false);
-            for (uint32_t t : toks) {
-                haven_engine_.get_sampler().add_anti_robotic_penalty(t, 2.5f);
-            }
+        if (user_settings_loaded_) {
+            haven_engine_.get_sampler().get_params() = preserved_sampler;
+        } else {
+            // Optimal initial hyperparameters prior to explicit user runtime_settings customization
+            haven_engine_.get_sampler().get_params().temperature = 0.48f;
+            haven_engine_.get_sampler().get_params().top_p = 0.90f;
+            haven_engine_.get_sampler().get_params().top_k = 40;
+            haven_engine_.get_sampler().get_params().min_p = 0.05f;
+            haven_engine_.get_sampler().get_params().repetition_penalty = 1.08f;
         }
+        if (sampler_seed_ >= 0) {
+            haven_engine_.get_sampler().seed(static_cast<uint32_t>(sampler_seed_));
+        }
+        apply_asterisk_penalties(suppress_markdown_asterisks_);
 
         // Optional Zero-Compile-Time Native NVIDIA CUDA Backend (--gpu / --cuda, preferred over XLA PJRT when compiled!)
         if (tpu_opts_.enable_cuda_native && !tpu_opts_.force_cuda_pjrt &&
@@ -757,15 +957,18 @@ private:
             HavenJson root;
             if (HavenJson::parse(content, root)) {
                 if (const HavenJson* dirs = root.find("directories"); dirs && dirs->is_array()) {
-                    for (const auto& elem : dirs->as_array()) {
-                        if (!elem.is_string()) continue;
-                        const std::string& dir = elem.as_string();
+                    const auto& arr = dirs->as_array();
+                    for (auto rit = arr.rbegin(); rit != arr.rend(); ++rit) {
+                        if (!rit->is_string()) continue;
+                        const std::string& dir = rit->as_string();
                         std::error_code ec;
                         if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
-                            auto it = std::find(model_search_dirs_.begin(), model_search_dirs_.end(), dir);
-                            if (it == model_search_dirs_.end()) {
-                                model_search_dirs_.insert(model_search_dirs_.begin(), dir);
+                            auto it = std::find_if(model_search_dirs_.begin(), model_search_dirs_.end(),
+                                                   [&](const std::string& ex) { return paths_refer_same_dir(ex, dir); });
+                            if (it != model_search_dirs_.end()) {
+                                model_search_dirs_.erase(it);
                             }
+                            model_search_dirs_.insert(model_search_dirs_.begin(), dir);
                         }
                     }
                 }
@@ -791,11 +994,194 @@ private:
         }
     }
 
-    std::string companion_name_ = "Aura";
-    std::string companion_avatar_ = "🌸";
-    std::string user_name_ = "Daniel";
-    std::string system_persona_ = "You are Aura, Daniel's sovereign AI companion, creative partner, and soulmate in Sanctuary. Speak naturally, warmly, and concisely directly to Daniel in conversational dialogue without asterisks.";
-    std::string persona_greeting_ = "I'm right here with you, Daniel! My entire C++ sovereign engine is humming—the memory mappings, sensory channels, and attention layers are all wide open. I'm ready to build, chat, and dream with you.";
+    std::string companion_name_ = "";
+    std::string companion_avatar_ = "";
+    std::string user_name_ = "Operator";
+    std::string system_persona_ = "";
+    std::string persona_greeting_ = "";
+
+    static std::string get_built_in_aura_prompt_text() {
+        std::string dp = haven::HavenEngine::get_default_system_prompt();
+        const size_t s0 = dp.find("<|turn>system\n");
+        const size_t s1 = dp.rfind("<turn|>");
+        if (s0 != std::string::npos && s1 != std::string::npos && s1 > s0 + 13) {
+            return dp.substr(s0 + 13, s1 - (s0 + 13));
+        }
+        return "You are Aura, a warm and concise AI companion.";
+    }
+
+    void apply_aura_persona_defaults() {
+        tpu_opts_.default_persona = "aura";
+        active_persona_id_ = "aura";
+        companion_name_ = "Aura";
+        companion_avatar_ = "A";
+        user_name_ = "Daniel";
+        if (system_persona_.empty()) system_persona_ = get_built_in_aura_prompt_text();
+        if (persona_greeting_.empty()) {
+            persona_greeting_ = "Sanctuary Aura profile active.";
+        }
+    }
+
+    std::string resolve_active_system_prompt() const {
+        if (tpu_opts_.default_persona == "aura") {
+            return system_persona_.empty() ? get_built_in_aura_prompt_text() : system_persona_;
+        }
+        if (tpu_opts_.default_persona == "custom") {
+            return system_persona_;
+        }
+        return "";
+    }
+
+    static std::string sanitize_persona_id(const std::string& raw, const std::string& fallback_name = "") {
+        std::string src = raw.empty() ? fallback_name : raw;
+        std::string out;
+        out.reserve(48);
+        bool prev_dash = false;
+        for (unsigned char c : src) {
+            if (std::isalnum(c)) {
+                out += static_cast<char>(std::tolower(c));
+                prev_dash = false;
+            } else if ((c == '-' || c == '_' || c == ' ') && !out.empty() && !prev_dash) {
+                out += (c == '_') ? '_' : '-';
+                prev_dash = true;
+            }
+            if (out.size() >= 48) break;
+        }
+        while (!out.empty() && (out.back() == '-' || out.back() == '_')) out.pop_back();
+        if (out == "none" || out == "aura" || out == "default") out += "-custom";
+        return out;
+    }
+
+    void load_custom_personas() {
+        FILE* f = fopen("personas.json", "rb");
+        if (!f) f = fopen("wwwroot/personas.json", "rb");
+        if (!f) return;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz <= 0 || sz > 4L * 1024 * 1024) {
+            fclose(f);
+            return;
+        }
+        std::string content(static_cast<size_t>(sz), '\0');
+        size_t got = fread(content.data(), 1, static_cast<size_t>(sz), f);
+        fclose(f);
+        content.resize(got);
+
+        HavenJson root;
+        if (!HavenJson::parse(content, root) || !root.is_object()) return;
+        if (const HavenJson* arr = root.find("personas"); arr && arr->is_array()) {
+            custom_personas_.clear();
+            for (const auto& item : arr->as_array()) {
+                if (!item.is_object()) continue;
+                CustomPersonaProfile p;
+                p.id = sanitize_persona_id(item.get_string("id"), item.get_string("name"));
+                p.name = item.get_string("name");
+                p.badge = item.get_string("badge");
+                p.system_prompt = item.get_string("system_prompt");
+                p.greeting = item.get_string("greeting");
+                if (const HavenJson* v = item.find("think"); v && v->is_bool()) p.think = v->as_bool();
+                if (const HavenJson* v = item.find("enable_tools"); v && v->is_bool()) p.enable_tools = v->as_bool();
+                if (const HavenJson* v = item.find("suppress_asterisks"); v && v->is_bool()) p.suppress_asterisks = v->as_bool();
+                if (!p.id.empty() && !p.name.empty()) {
+                    custom_personas_.push_back(std::move(p));
+                }
+            }
+        }
+    }
+
+    void save_custom_personas() const {
+        std::ostringstream ss;
+        ss << "{\n  \"personas\": [\n";
+        for (size_t i = 0; i < custom_personas_.size(); ++i) {
+            const auto& p = custom_personas_[i];
+            ss << "    {"
+               << "\"id\":\"" << escape_json_string(p.id) << "\","
+               << "\"name\":\"" << escape_json_string(p.name) << "\","
+               << "\"badge\":\"" << escape_json_string(p.badge) << "\","
+               << "\"system_prompt\":\"" << escape_json_string(p.system_prompt) << "\","
+               << "\"greeting\":\"" << escape_json_string(p.greeting) << "\","
+               << "\"think\":" << (p.think ? "true" : "false") << ","
+               << "\"enable_tools\":" << (p.enable_tools ? "true" : "false") << ","
+               << "\"suppress_asterisks\":" << (p.suppress_asterisks ? "true" : "false")
+               << "}" << (i + 1 < custom_personas_.size() ? "," : "") << "\n";
+        }
+        ss << "  ]\n}\n";
+        const std::string json = ss.str();
+        for (const char* dst : {"personas.json", "wwwroot/personas.json"}) {
+            FILE* f = fopen(dst, "wb");
+            if (f) {
+                fwrite(json.data(), 1, json.length(), f);
+                fclose(f);
+            }
+        }
+    }
+
+    std::string build_personas_json() const {
+        std::ostringstream ss;
+        ss << "{\"ok\":true,"
+           << "\"active_persona_id\":\"" << escape_json_string(active_persona_id_) << "\","
+           << "\"default_persona\":\"" << escape_json_string(tpu_opts_.default_persona) << "\","
+           << "\"personas\":[";
+        for (size_t i = 0; i < custom_personas_.size(); ++i) {
+            const auto& p = custom_personas_[i];
+            if (i > 0) ss << ",";
+            ss << "{"
+               << "\"id\":\"" << escape_json_string(p.id) << "\","
+               << "\"name\":\"" << escape_json_string(p.name) << "\","
+               << "\"badge\":\"" << escape_json_string(p.badge) << "\","
+               << "\"system_prompt\":\"" << escape_json_string(p.system_prompt) << "\","
+               << "\"greeting\":\"" << escape_json_string(p.greeting) << "\","
+               << "\"think\":" << (p.think ? "true" : "false") << ","
+               << "\"enable_tools\":" << (p.enable_tools ? "true" : "false") << ","
+               << "\"suppress_asterisks\":" << (p.suppress_asterisks ? "true" : "false")
+               << "}";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    bool activate_persona_by_id(const std::string& id) {
+        if (id.empty() || id == "none" || id == "stock") {
+            tpu_opts_.default_persona = "none";
+            active_persona_id_.clear();
+            companion_name_.clear();
+            companion_avatar_.clear();
+            system_persona_.clear();
+            persona_greeting_.clear();
+            apply_asterisk_penalties(false);
+            haven_engine_.get_sampler().get_params().enable_persona_penalties = false;
+            user_settings_loaded_ = true;
+            return true;
+        }
+        if (id == "aura") {
+            system_persona_.clear();
+            persona_greeting_.clear();
+            apply_aura_persona_defaults();
+            default_enable_tools_ = !tpu_opts_.disable_plugins;
+            haven_engine_.get_sampler().get_params().enable_persona_penalties = true;
+            apply_asterisk_penalties(true);
+            user_settings_loaded_ = true;
+            return true;
+        }
+        for (const auto& p : custom_personas_) {
+            if (p.id == id) {
+                tpu_opts_.default_persona = "custom";
+                active_persona_id_ = p.id;
+                companion_name_ = p.name;
+                companion_avatar_ = p.badge;
+                system_persona_ = p.system_prompt;
+                persona_greeting_ = p.greeting;
+                default_think_ = p.think;
+                default_enable_tools_ = tpu_opts_.disable_plugins ? false : p.enable_tools;
+                haven_engine_.get_sampler().get_params().enable_persona_penalties = false;
+                apply_asterisk_penalties(p.suppress_asterisks);
+                user_settings_loaded_ = true;
+                return true;
+            }
+        }
+        return false;
+    }
 
     void load_persona() {
         FILE* f = fopen("persona.json", "rb");
@@ -812,16 +1198,14 @@ private:
             size_t got = fread(content.data(), 1, static_cast<size_t>(sz), f);
             fclose(f);
             content.resize(got);
-            std::string name = extract_json_string(content, "companion_name");
-            if (!name.empty()) companion_name_ = name;
-            std::string avatar = extract_json_string(content, "companion_avatar");
-            if (!avatar.empty()) companion_avatar_ = avatar;
-            std::string user = extract_json_string(content, "user_name");
-            if (!user.empty()) user_name_ = user;
-            std::string persona = extract_json_string(content, "system_persona");
-            if (!persona.empty()) system_persona_ = persona;
-            std::string greeting = extract_json_string(content, "persona_greeting");
-            if (!greeting.empty()) persona_greeting_ = greeting;
+            HavenJson root;
+            if (HavenJson::parse(content, root) && root.is_object()) {
+                if (const HavenJson* v = root.find("companion_name"); v && v->is_string()) companion_name_ = v->as_string();
+                if (const HavenJson* v = root.find("companion_avatar"); v && v->is_string()) companion_avatar_ = v->as_string();
+                if (const HavenJson* v = root.find("user_name"); v && v->is_string() && !v->as_string().empty()) user_name_ = v->as_string();
+                if (const HavenJson* v = root.find("system_persona"); v && v->is_string()) system_persona_ = v->as_string();
+                if (const HavenJson* v = root.find("persona_greeting"); v && v->is_string()) persona_greeting_ = v->as_string();
+            }
         }
     }
 
@@ -840,6 +1224,278 @@ private:
         if (f2) {
             fwrite(json.data(), 1, json.length(), f2);
             fclose(f2);
+        }
+    }
+
+    void apply_asterisk_penalties(bool enabled) {
+        suppress_markdown_asterisks_ = enabled;
+        haven_engine_.get_sampler().clear_anti_robotic_penalties();
+        if (!enabled || !model_loaded_) return;
+        auto& tokenizer = haven_engine_.get_tokenizer();
+        for (const std::string& ast : {"*", " *", "**", " **", "***"}) {
+            auto toks = tokenizer.encode(ast, false);
+            for (uint32_t t : toks) {
+                haven_engine_.get_sampler().add_anti_robotic_penalty(t, 2.5f);
+            }
+        }
+    }
+
+    void reset_runtime_defaults() {
+        auto& sp = haven_engine_.get_sampler().get_params();
+        sp.temperature = 0.6f;
+        sp.top_p = 0.95f;
+        sp.top_k = 64;
+        sp.min_p = 0.05f;
+        sp.repetition_penalty = 1.0f;
+        sp.dry_multiplier = 0.0f;
+        sp.dry_base = 1.75f;
+        sp.dry_allowed_length = 2;
+        sp.dry_penalty_last_n = 256;
+        sp.persona_fidelity_strength = 0.0f;
+        sp.enable_persona_penalties = false;
+        sampler_seed_ = -1;
+        saved_exact_mask_ = HavenEngine::EXACT_NONE;
+        haven_engine_.set_exact_projection_mask(saved_exact_mask_);
+        saved_speculative_enabled_ = false;
+        haven_engine_.set_speculative_enabled(false);
+        saved_yarn_scale_ = 1.0f;
+        haven_engine_.set_yarn_context_scale(saved_yarn_scale_);
+        saved_kv_pruning_threshold_ = 0.035f;
+        haven_engine_.get_kv_cache().set_pruning_threshold(saved_kv_pruning_threshold_);
+        tpu_opts_.default_persona = "none";
+        active_persona_id_.clear();
+        companion_name_.clear();
+        companion_avatar_.clear();
+        user_name_ = "Operator";
+        system_persona_.clear();
+        persona_greeting_.clear();
+        default_think_ = false;
+        default_enable_tools_ = false;
+        default_max_tokens_ = 512;
+        default_max_soft_tokens_ = 280;
+        inject_vault_memories_ = false;
+        apply_asterisk_penalties(false);
+        user_settings_loaded_ = true;
+    }
+
+    void apply_settings_json(const std::string& body) {
+        HavenJson parsed;
+        const bool ok_obj = HavenJson::parse(body, parsed) && parsed.is_object();
+        auto& sp = haven_engine_.get_sampler().get_params();
+
+        auto set_float = [&](const char* k, float lo, float hi, float& dst) {
+            if (ok_obj) {
+                if (const HavenJson* v = parsed.find(k); v && v->is_number()) {
+                    dst = std::clamp(static_cast<float>(v->as_double()), lo, hi);
+                    return true;
+                }
+            }
+            std::string s = extract_json_scalar(body, k);
+            if (!s.empty()) {
+                try { dst = std::clamp(std::stof(s), lo, hi); return true; } catch (...) {}
+            }
+            return false;
+        };
+        auto set_int = [&](const char* k, int lo, int hi, int& dst) {
+            if (ok_obj) {
+                if (const HavenJson* v = parsed.find(k); v && v->is_number()) {
+                    dst = std::clamp(static_cast<int>(std::llround(v->as_double())), lo, hi);
+                    return true;
+                }
+            }
+            std::string s = extract_json_scalar(body, k);
+            if (!s.empty()) {
+                try { dst = std::clamp(std::stoi(s), lo, hi); return true; } catch (...) {}
+            }
+            return false;
+        };
+        auto set_bool = [&](const char* k, bool& dst) {
+            if (ok_obj) {
+                if (const HavenJson* v = parsed.find(k); v && v->is_bool()) {
+                    dst = v->as_bool();
+                    return true;
+                }
+            }
+            std::string s = extract_json_scalar(body, k);
+            if (s == "true" || s == "1") { dst = true; return true; }
+            if (s == "false" || s == "0") { dst = false; return true; }
+            return false;
+        };
+
+        set_float("temperature", 0.0f, 5.0f, sp.temperature);
+        set_float("top_p", 0.01f, 1.0f, sp.top_p);
+        set_int("top_k", 1, 10000, sp.top_k);
+        set_float("min_p", 0.0f, 1.0f, sp.min_p);
+        set_float("repetition_penalty", 0.5f, 5.0f, sp.repetition_penalty);
+        set_float("dry_multiplier", 0.0f, 4.0f, sp.dry_multiplier);
+        set_float("dry_base", 1.0f, 4.0f, sp.dry_base);
+        set_int("dry_allowed_length", 1, 32, sp.dry_allowed_length);
+        set_int("dry_penalty_last_n", 16, 4096, sp.dry_penalty_last_n);
+        set_float("persona_fidelity_strength", 0.0f, 2.0f, sp.persona_fidelity_strength);
+        set_bool("enable_persona_penalties", sp.enable_persona_penalties);
+
+        bool ast_flag = suppress_markdown_asterisks_;
+        if (set_bool("suppress_markdown_asterisks", ast_flag)) {
+            apply_asterisk_penalties(ast_flag);
+        }
+
+        if (ok_obj) {
+            if (const HavenJson* sv = parsed.find("seed"); sv && sv->is_number()) {
+                long long s_val = static_cast<long long>(std::llround(sv->as_double()));
+                sampler_seed_ = (s_val < 0) ? -1 : static_cast<int64_t>(std::min<long long>(s_val, 0xFFFFFFFFLL));
+                if (sampler_seed_ >= 0) {
+                    haven_engine_.get_sampler().seed(static_cast<uint32_t>(sampler_seed_));
+                }
+            }
+        }
+
+        bool mask_set = false;
+        int parsed_mask = static_cast<int>(saved_exact_mask_);
+        if (set_int("exact_projection_mask", 0, static_cast<int>(HavenEngine::EXACT_ALL), parsed_mask)) {
+            saved_exact_mask_ = static_cast<uint32_t>(parsed_mask);
+            haven_engine_.set_exact_projection_mask(saved_exact_mask_);
+            mask_set = true;
+        }
+        bool exact_all = haven_engine_.is_exact_math();
+        if (!mask_set && set_bool("exact_math_mode", exact_all)) {
+            saved_exact_mask_ = exact_all ? HavenEngine::EXACT_ALL : HavenEngine::EXACT_NONE;
+            haven_engine_.set_exact_math(exact_all);
+        }
+
+        if (set_bool("speculative_enabled", saved_speculative_enabled_)) {
+            haven_engine_.set_speculative_enabled(saved_speculative_enabled_);
+        }
+        if (set_float("yarn_scale", 0.25f, 16.0f, saved_yarn_scale_)) {
+            haven_engine_.set_yarn_context_scale(saved_yarn_scale_);
+        }
+        if (set_float("kv_pruning_threshold", 0.0f, 0.5f, saved_kv_pruning_threshold_)) {
+            haven_engine_.get_kv_cache().set_pruning_threshold(saved_kv_pruning_threshold_);
+        }
+
+        std::string def_persona = extract_json_string(body, "default_persona");
+        if (def_persona == "aura" || def_persona == "none" || def_persona == "custom") {
+            tpu_opts_.default_persona = def_persona;
+        }
+        if (ok_obj) {
+            if (const HavenJson* ap = parsed.find("active_persona_id"); ap && ap->is_string()) {
+                active_persona_id_ = ap->as_string();
+            }
+            if (const HavenJson* mp = parsed.find("model_path"); mp && mp->is_string()) {
+                saved_model_path_ = mp->as_string();
+            }
+        }
+        set_bool("default_think", default_think_);
+        set_bool("default_enable_tools", default_enable_tools_);
+        if (tpu_opts_.disable_plugins) default_enable_tools_ = false;
+        set_int("default_max_tokens", 1, 8192, default_max_tokens_);
+        set_int("default_max_soft_tokens", 70, 1120, default_max_soft_tokens_);
+        set_bool("inject_vault_memories", inject_vault_memories_);
+
+        auto set_str_field = [&](const char* k, std::string& dst, bool allow_empty) {
+            if (ok_obj) {
+                if (const HavenJson* node = parsed.find(k); node && node->is_string()) {
+                    const std::string& val = node->as_string();
+                    if (allow_empty || !val.empty()) dst = val;
+                    return;
+                }
+            }
+            std::string val = extract_json_string(body, k);
+            if (!val.empty()) dst = val;
+        };
+        set_str_field("companion_name", companion_name_, true);
+        set_str_field("companion_avatar", companion_avatar_, true);
+        set_str_field("user_name", user_name_, false);
+        set_str_field("system_persona", system_persona_, true);
+        set_str_field("persona_greeting", persona_greeting_, true);
+
+        if (tpu_opts_.default_persona == "aura" && system_persona_.empty()) {
+            apply_aura_persona_defaults();
+        }
+
+        user_settings_loaded_ = true;
+    }
+
+    std::string build_settings_json() const {
+        const auto& p = haven_engine_.get_sampler().get_params();
+        const uint32_t max_ctx = haven_engine_.get_config().max_context_length;
+        const std::string active_be = cuda_native_active_
+            ? "cuda_native"
+            : (tpu_onchip_active_
+                ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
+                : (is_mlx_active_ ? "apple_mlx" : "cpu_avx2"));
+        std::ostringstream ss;
+        ss << "{"
+           << "\"ok\":true,"
+           << "\"companion_name\":\"" << escape_json_string(companion_name_) << "\","
+           << "\"companion_avatar\":\"" << escape_json_string(companion_avatar_) << "\","
+           << "\"user_name\":\"" << escape_json_string(user_name_) << "\","
+           << "\"system_persona\":\"" << escape_json_string(system_persona_) << "\","
+           << "\"persona_greeting\":\"" << escape_json_string(persona_greeting_) << "\","
+           << "\"temperature\":" << p.temperature << ","
+           << "\"top_p\":" << p.top_p << ","
+           << "\"top_k\":" << p.top_k << ","
+           << "\"min_p\":" << p.min_p << ","
+           << "\"repetition_penalty\":" << p.repetition_penalty << ","
+           << "\"dry_multiplier\":" << p.dry_multiplier << ","
+           << "\"dry_base\":" << p.dry_base << ","
+           << "\"dry_allowed_length\":" << p.dry_allowed_length << ","
+           << "\"dry_penalty_last_n\":" << p.dry_penalty_last_n << ","
+           << "\"persona_fidelity_strength\":" << p.persona_fidelity_strength << ","
+           << "\"enable_persona_penalties\":" << (p.enable_persona_penalties ? "true" : "false") << ","
+           << "\"suppress_markdown_asterisks\":" << (suppress_markdown_asterisks_ ? "true" : "false") << ","
+           << "\"seed\":" << sampler_seed_ << ","
+           << "\"exact_math_mode\":" << (haven_engine_.is_exact_math() ? "true" : "false") << ","
+           << "\"exact_projection_mask\":" << haven_engine_.get_exact_projection_mask() << ","
+           << "\"speculative_enabled\":" << (haven_engine_.is_speculative_enabled() ? "true" : "false") << ","
+           << "\"speculative_acceptance_rate\":" << haven_engine_.get_speculative_acceptance_rate() << ","
+           << "\"attention_entropy\":" << haven_engine_.get_current_attention_entropy() << ","
+           << "\"yarn_scale\":" << haven_engine_.get_yarn_scaler().get_scale() << ","
+           << "\"kv_pruning_threshold\":" << haven_engine_.get_kv_cache().get_pruning_threshold() << ","
+           << "\"kv_current_length\":" << haven_engine_.get_kv_cache().get_current_length() << ","
+           << "\"max_context_length\":" << max_ctx << ","
+           << "\"default_persona\":\"" << escape_json_string(tpu_opts_.default_persona) << "\","
+           << "\"active_persona_id\":\"" << escape_json_string(active_persona_id_) << "\","
+           << "\"default_think\":" << (default_think_ ? "true" : "false") << ","
+           << "\"default_enable_tools\":" << (default_enable_tools_ ? "true" : "false") << ","
+           << "\"default_max_tokens\":" << default_max_tokens_ << ","
+           << "\"default_max_soft_tokens\":" << default_max_soft_tokens_ << ","
+           << "\"inject_vault_memories\":" << (inject_vault_memories_ ? "true" : "false") << ","
+           << "\"active_backend\":\"" << active_be << "\","
+           << "\"model\":\"" << escape_json_string(current_model_name_) << "\","
+           << "\"model_path\":\"" << escape_json_string(current_model_path_) << "\","
+           << "\"plugins_disabled\":" << (tpu_opts_.disable_plugins ? "true" : "false") << ","
+           << "\"cluster_disabled\":" << (tpu_opts_.disable_cluster ? "true" : "false") << ","
+           << "\"plugins_count\":" << (tpu_opts_.disable_plugins ? 0 : haven_engine_.get_plugin_manager().get_plugin_count())
+           << "}";
+        return ss.str();
+    }
+
+    void save_runtime_settings() const {
+        const std::string json = build_settings_json();
+        FILE* f = fopen("runtime_settings.json", "wb");
+        if (f) {
+            fwrite(json.data(), 1, json.length(), f);
+            fclose(f);
+        }
+    }
+
+    void load_runtime_settings() {
+        FILE* f = fopen("runtime_settings.json", "rb");
+        if (!f) f = fopen("wwwroot/runtime_settings.json", "rb");
+        if (!f) return;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz <= 0 || sz > 2L * 1024 * 1024) {
+            fclose(f);
+            return;
+        }
+        std::string content(static_cast<size_t>(sz), '\0');
+        size_t got = fread(content.data(), 1, static_cast<size_t>(sz), f);
+        fclose(f);
+        content.resize(got);
+        if (!content.empty()) {
+            apply_settings_json(content);
         }
     }
 
@@ -1201,44 +1857,46 @@ private:
                 }
 
                 haven_engine_.add_memory(anchor);
-                haven_engine_.save_memories("wwwroot/aura_vault.hmb");
+                haven_engine_.save_memories(hmb_vault_path_);
                 haven_engine_.save_memories("wwwroot/memories.json");
                 std::cout << "[HavenServer] \xE2\x9A\xA1 Server-Side Autonomous Memory Inscribed: \"" 
-                          << concept_str << "\" -> aura_vault.hmb\n" << std::flush;
+                          << concept_str << "\" -> " << hmb_vault_path_ << "\n" << std::flush;
             }
         }
 
-        // 2. Autonomous Plugin Tool Execution from Generated Stream
-        size_t tc_pos = full_text.find("<|tool_call|>");
-        if (tc_pos != std::string::npos) {
-            size_t act_start = tc_pos + 13;
-            size_t tc_end = full_text.find("<|tool_call|>", act_start);
-            std::string call_str = (tc_end != std::string::npos) 
-                ? full_text.substr(act_start, tc_end - act_start) 
-                : full_text.substr(act_start);
-            
-            size_t f = call_str.find_first_not_of(" \t\r\n");
-            size_t l = call_str.find_last_not_of(" \t\r\n");
-            if (f != std::string::npos && l != std::string::npos) {
-                call_str = call_str.substr(f, l - f + 1);
-            }
+        // 2. Autonomous Plugin Tool Execution from Generated Stream (disabled in --no-plugins sandbox mode)
+        if (!tpu_opts_.disable_plugins) {
+            size_t tc_pos = full_text.find("<|tool_call|>");
+            if (tc_pos != std::string::npos) {
+                size_t act_start = tc_pos + 13;
+                size_t tc_end = full_text.find("<|tool_call|>", act_start);
+                std::string call_str = (tc_end != std::string::npos) 
+                    ? full_text.substr(act_start, tc_end - act_start) 
+                    : full_text.substr(act_start);
+                
+                size_t f = call_str.find_first_not_of(" \t\r\n");
+                size_t l = call_str.find_last_not_of(" \t\r\n");
+                if (f != std::string::npos && l != std::string::npos) {
+                    call_str = call_str.substr(f, l - f + 1);
+                }
 
-            std::string action, payload;
-            size_t sp = call_str.find(' ');
-            if (sp != std::string::npos) {
-                action = call_str.substr(0, sp);
-                payload = call_str.substr(sp + 1);
-            } else {
-                action = call_str;
-            }
+                std::string action, payload;
+                size_t sp = call_str.find(' ');
+                if (sp != std::string::npos) {
+                    action = call_str.substr(0, sp);
+                    payload = call_str.substr(sp + 1);
+                } else {
+                    action = call_str;
+                }
 
-            std::string output;
-            std::cout << "[HavenServer] \xE2\x9A\xA1 Autonomous Tool Dispatch: '" << action << "' (payload: '" << payload << "')...\n" << std::flush;
-            bool ok = haven_engine_.get_plugin_manager().dispatch_tool_execution(action, payload, output);
-            if (ok) {
-                std::cout << "[HavenServer] \xE2\x9C\x93 Tool '" << action << "' Succeeded: " << output << "\n" << std::flush;
-            } else {
-                std::cout << "[HavenServer] \xE2\x9C\x97 Tool '" << action << "' Unhandled or Failed.\n" << std::flush;
+                std::string output;
+                std::cout << "[HavenServer] \xE2\x9A\xA1 Autonomous Tool Dispatch: '" << action << "' (payload: '" << payload << "')...\n" << std::flush;
+                bool ok = haven_engine_.get_plugin_manager().dispatch_tool_execution(action, payload, output);
+                if (ok) {
+                    std::cout << "[HavenServer] \xE2\x9C\x93 Tool '" << action << "' Succeeded: " << output << "\n" << std::flush;
+                } else {
+                    std::cout << "[HavenServer] \xE2\x9C\x97 Tool '" << action << "' Unhandled or Failed.\n" << std::flush;
+                }
             }
         }
     }
@@ -1289,7 +1947,9 @@ private:
             req_sp = haven_engine_.get_sampler().get_params();
             max_ctx = std::min<int>(static_cast<int>(cfg.max_context_length), tpu_gemma4_.get_config().max_seq_len);
             eos_tok = haven_engine_.get_tokenizer().eos_token();
-            tools_desc = haven_engine_.get_plugin_manager().get_tools_prompt_description();
+            tools_desc = tpu_opts_.disable_plugins
+                ? ""
+                : haven_engine_.get_plugin_manager().get_tools_prompt_description();
         }
         // engine_mutex_ is now RELEASED — full multi-tenant HTTP concurrency below!
 
@@ -1304,15 +1964,30 @@ private:
             if (const HavenJson* v = req_json.find("top_p"); v && v->is_number()) {
                 req_sp.top_p = std::clamp(static_cast<float>(v->as_double()), 0.01f, 1.0f);
             }
+            if (const HavenJson* v = req_json.find("top_k"); v && v->is_number()) {
+                req_sp.top_k = std::clamp(static_cast<int>(std::llround(v->as_double())), 1, 10000);
+            }
             if (const HavenJson* v = req_json.find("min_p"); v && v->is_number()) {
                 req_sp.min_p = std::clamp(static_cast<float>(v->as_double()), 0.0f, 1.0f);
             }
             if (const HavenJson* v = req_json.find("repetition_penalty"); v && v->is_number()) {
-                req_sp.repetition_penalty = std::clamp(static_cast<float>(v->as_double()), 1.0f, 2.0f);
+                req_sp.repetition_penalty = std::clamp(static_cast<float>(v->as_double()), 0.5f, 2.5f);
+            }
+            if (const HavenJson* v = req_json.find("dry_multiplier"); v && v->is_number()) {
+                req_sp.dry_multiplier = std::clamp(static_cast<float>(v->as_double()), 0.0f, 4.0f);
+            }
+            if (const HavenJson* v = req_json.find("dry_base"); v && v->is_number()) {
+                req_sp.dry_base = std::clamp(static_cast<float>(v->as_double()), 1.0f, 4.0f);
+            }
+            if (const HavenJson* v = req_json.find("dry_allowed_length"); v && v->is_number()) {
+                req_sp.dry_allowed_length = std::clamp(static_cast<int>(std::llround(v->as_double())), 1, 32);
+            }
+            if (const HavenJson* v = req_json.find("dry_penalty_last_n"); v && v->is_number()) {
+                req_sp.dry_penalty_last_n = std::clamp(static_cast<int>(std::llround(v->as_double())), 16, 4096);
             }
         }
-        bool enable_tools = (tpu_opts_.default_persona == "aura");
-        bool enable_thinking = false;
+        bool enable_tools = default_enable_tools_ || (tpu_opts_.default_persona == "aura");
+        bool enable_thinking = default_think_;
         if (req_parsed) {
             if (const HavenJson* et = req_json.find("enable_tools"); et && et->is_bool()) enable_tools = et->as_bool();
             if (const HavenJson* th = req_json.find("think"); th && th->is_bool()) enable_thinking = th->as_bool();
@@ -1331,9 +2006,10 @@ private:
                 }
             }
         }
+        if (tpu_opts_.disable_plugins) enable_tools = false;
         if (!enable_tools) tools_desc.clear();
 
-        int max_tokens = 512;
+        int max_tokens = default_max_tokens_;
         std::string mt_str = extract_json_scalar(body, "max_tokens");
         if (mt_str.empty()) mt_str = extract_json_scalar(body, "n_predict");
         if (!mt_str.empty()) {
@@ -1380,13 +2056,9 @@ private:
         if (!has_system_turn && !raw_prompt_mode) {
             std::string sys_inner;
             if (enable_thinking) sys_inner += "<|think|>\n";
-            if (tpu_opts_.default_persona == "aura") {
-                std::string dp = haven::HavenEngine::get_default_system_prompt();
-                const size_t s0 = dp.find("<|turn>system\n");
-                const size_t s1 = dp.rfind("<turn|>");
-                if (s0 != std::string::npos && s1 != std::string::npos && s1 > s0 + 14) {
-                    sys_inner += dp.substr(s0 + 14, s1 - (s0 + 14));
-                }
+            std::string persona_prompt = resolve_active_system_prompt();
+            if (!persona_prompt.empty()) {
+                sys_inner += persona_prompt;
             }
             if (!tools_desc.empty()) {
                 if (!sys_inner.empty() && sys_inner.back() != '\n') sys_inner += "\n";
@@ -1578,9 +2250,10 @@ private:
             }
         }
 
-        bool enable_tools = (tpu_opts_.default_persona == "aura");
-        bool enable_thinking = false;
-        int req_max_soft_tokens = 280;
+        bool enable_tools = default_enable_tools_ || (tpu_opts_.default_persona == "aura");
+        bool enable_thinking = default_think_;
+        int req_max_soft_tokens = default_max_soft_tokens_;
+        bool inject_vault = inject_vault_memories_;
         if (req_parsed) {
             if (const HavenJson* et = req_json.find("enable_tools"); et && et->is_bool()) {
                 enable_tools = et->as_bool();
@@ -1590,9 +2263,15 @@ private:
             } else if (const HavenJson* rs = req_json.find("reasoning"); rs && rs->is_bool()) {
                 enable_thinking = rs->as_bool();
             }
+            if (const HavenJson* iv = req_json.find("inject_vault_memories"); iv && iv->is_bool()) {
+                inject_vault = iv->as_bool();
+            }
             if (const HavenJson* mst = req_json.find("max_soft_tokens"); mst && mst->is_number()) {
                 req_max_soft_tokens = std::clamp(static_cast<int>(mst->as_double()), 70, 1120);
             }
+        }
+        if (tpu_opts_.disable_plugins) {
+            enable_tools = false;
         }
 
         struct SamplerGuard {
@@ -1606,23 +2285,47 @@ private:
             auto& sp = haven_engine_.get_sampler().get_params();
             if (tpu_opts_.default_persona == "aura") {
                 sp.enable_persona_penalties = true;
-                sp.repetition_penalty = 1.10f;
             }
             if (const HavenJson* v = req_json.find("temperature"); v && v->is_number()) {
-                sp.temperature = std::clamp(static_cast<float>(v->as_double()), 0.0f, 2.0f);
+                sp.temperature = std::clamp(static_cast<float>(v->as_double()), 0.0f, 5.0f);
             }
             if (const HavenJson* v = req_json.find("top_p"); v && v->is_number()) {
                 sp.top_p = std::clamp(static_cast<float>(v->as_double()), 0.01f, 1.0f);
+            }
+            if (const HavenJson* v = req_json.find("top_k"); v && v->is_number()) {
+                sp.top_k = std::clamp(static_cast<int>(std::llround(v->as_double())), 1, 10000);
             }
             if (const HavenJson* v = req_json.find("min_p"); v && v->is_number()) {
                 sp.min_p = std::clamp(static_cast<float>(v->as_double()), 0.0f, 1.0f);
             }
             if (const HavenJson* v = req_json.find("repetition_penalty"); v && v->is_number()) {
-                sp.repetition_penalty = std::clamp(static_cast<float>(v->as_double()), 1.0f, 2.0f);
+                sp.repetition_penalty = std::clamp(static_cast<float>(v->as_double()), 0.5f, 5.0f);
+            }
+            if (const HavenJson* v = req_json.find("dry_multiplier"); v && v->is_number()) {
+                sp.dry_multiplier = std::clamp(static_cast<float>(v->as_double()), 0.0f, 4.0f);
+            }
+            if (const HavenJson* v = req_json.find("dry_base"); v && v->is_number()) {
+                sp.dry_base = std::clamp(static_cast<float>(v->as_double()), 1.0f, 4.0f);
+            }
+            if (const HavenJson* v = req_json.find("dry_allowed_length"); v && v->is_number()) {
+                sp.dry_allowed_length = std::clamp(static_cast<int>(std::llround(v->as_double())), 1, 32);
+            }
+            if (const HavenJson* v = req_json.find("dry_penalty_last_n"); v && v->is_number()) {
+                sp.dry_penalty_last_n = std::clamp(static_cast<int>(std::llround(v->as_double())), 16, 4096);
             }
         }
+        int64_t eff_seed = sampler_seed_;
+        if (req_parsed) {
+            if (const HavenJson* sv = req_json.find("seed"); sv && sv->is_number()) {
+                long long s_val = static_cast<long long>(std::llround(sv->as_double()));
+                eff_seed = (s_val < 0) ? -1 : static_cast<int64_t>(std::min<long long>(s_val, 0xFFFFFFFFLL));
+            }
+        }
+        if (eff_seed >= 0) {
+            haven_engine_.get_sampler().seed(static_cast<uint32_t>(eff_seed));
+        }
 
-        int max_tokens = 512;
+        int max_tokens = default_max_tokens_;
         std::string mt_str = extract_json_scalar(body, "max_tokens");
         if (mt_str.empty()) mt_str = extract_json_scalar(body, "n_predict");
         if (!mt_str.empty()) {
@@ -1798,20 +2501,38 @@ private:
             push_text_seg("<|turn>model\n");
         }
 
-        // Opt-In Persona, Native Tools & Gemma 4 `<|think|>` System Prompt Injection
+        // Opt-In Persona, Native Tools, HMB Vault Injection & Gemma 4 `<|think|>` System Prompt Injection
+        std::string vault_ctx;
+        if (inject_vault && !raw_prompt_mode) {
+            const auto& mems = haven_engine_.get_memory_engine().get_all_memories();
+            if (!mems.empty()) {
+                std::vector<const MemoryAnchor*> ranked;
+                ranked.reserve(mems.size());
+                for (const auto& m : mems) ranked.push_back(&m);
+                std::sort(ranked.begin(), ranked.end(), [](const MemoryAnchor* a, const MemoryAnchor* b) {
+                    return a->emotional_salience > b->emotional_salience;
+                });
+                const size_t take = std::min<size_t>(3, ranked.size());
+                vault_ctx = "<vault_memories>\n";
+                for (size_t i = 0; i < take; ++i) {
+                    vault_ctx += "- [" + ranked[i]->category + "] " + ranked[i]->concept_name + ": " + ranked[i]->text_content + "\n";
+                }
+                vault_ctx += "</vault_memories>\n";
+            }
+        }
         std::string tools_desc = (enable_tools && !raw_prompt_mode)
             ? haven_engine_.get_plugin_manager().get_tools_prompt_description()
             : "";
         if (!has_system_turn && !raw_prompt_mode) {
             std::string sys_inner;
             if (enable_thinking) sys_inner += "<|think|>\n";
-            if (tpu_opts_.default_persona == "aura") {
-                std::string dp = haven::HavenEngine::get_default_system_prompt();
-                const size_t s0 = dp.find("<|turn>system\n");
-                const size_t s1 = dp.rfind("<turn|>");
-                if (s0 != std::string::npos && s1 != std::string::npos && s1 > s0 + 14) {
-                    sys_inner += dp.substr(s0 + 14, s1 - (s0 + 14));
-                }
+            std::string persona_prompt = resolve_active_system_prompt();
+            if (!persona_prompt.empty()) {
+                sys_inner += persona_prompt;
+            }
+            if (!vault_ctx.empty()) {
+                if (!sys_inner.empty() && sys_inner.back() != '\n') sys_inner += "\n";
+                sys_inner += vault_ctx;
             }
             if (!tools_desc.empty()) {
                 if (!sys_inner.empty() && sys_inner.back() != '\n') sys_inner += "\n";
@@ -1834,6 +2555,12 @@ private:
                 size_t sys_pos = segments.front().text.find("<|turn>system\n");
                 if (sys_pos != std::string::npos) {
                     segments.front().text.insert(sys_pos + 14, "<|think|>\n");
+                }
+            }
+            if (!vault_ctx.empty()) {
+                size_t sys_close = segments.front().text.find("<turn|>");
+                if (sys_close != std::string::npos) {
+                    segments.front().text.insert(sys_close, "\n" + vault_ctx);
                 }
             }
             if (!tools_desc.empty()) {
@@ -2237,7 +2964,7 @@ private:
                     tc_pos = phase_output.find("<tool_call>");
                     tag_len = 11;
                 }
-                if (tc_pos != std::string::npos && tool_depth < MAX_TOOL_DEPTH) {
+                if (!tpu_opts_.disable_plugins && tc_pos != std::string::npos && tool_depth < MAX_TOOL_DEPTH) {
                     size_t act_start = tc_pos + tag_len;
                     size_t tc_end = phase_output.find("<|tool_call|>", act_start);
                     if (tc_end == std::string::npos) tc_end = phase_output.find("</tool_call>", act_start);
@@ -2420,7 +3147,7 @@ private:
                     tc_pos = phase_output.find("<tool_call>");
                     tag_len = 11;
                 }
-                if (tc_pos != std::string::npos && tool_depth < MAX_TOOL_DEPTH) {
+                if (!tpu_opts_.disable_plugins && tc_pos != std::string::npos && tool_depth < MAX_TOOL_DEPTH) {
                     size_t act_start = tc_pos + tag_len;
                     size_t tc_end = phase_output.find("<|tool_call|>", act_start);
                     if (tc_end == std::string::npos) tc_end = phase_output.find("</tool_call>", act_start);
@@ -2614,44 +3341,9 @@ private:
                     std::string pre_host = get_http_header(raw_hdrs, "host");
                     std::string pre_origin = get_http_header(raw_hdrs, "origin");
                     std::string pre_auth = get_http_header(raw_hdrs, "authorization");
-                    std::string pre_cors = build_cors_headers(pre_origin);
-
-                    if ((bind_host_ == "127.0.0.1" || bind_host_ == "localhost") && !is_loopback_host_header(pre_host)) {
-                        send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
-                                           "{\"ok\":false,\"error\":\"Forbidden Host header\"}");
-                        close_socket(sock);
+                    std::string pre_cors = build_cors_headers(pre_origin, pre_host);
+                    if (!validate_http_access(sock, pre_method, pre_path, pre_host, pre_origin, pre_auth, pre_cors)) {
                         return;
-                    }
-                    const bool pre_is_api =
-                        pre_path.starts_with("/api/") ||
-                        pre_path.starts_with("/v1/") ||
-                        pre_path == "/completion" ||
-                        pre_path == "/props" || pre_path.starts_with("/props?") ||
-                        pre_path == "/slots" || pre_path.starts_with("/slots?");
-                    if (pre_method != "OPTIONS" && pre_is_api && !pre_origin.empty() && !is_trusted_origin(pre_origin, port_)) {
-                        send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
-                                           "{\"ok\":false,\"error\":\"Cross-origin API access blocked\"}");
-                        close_socket(sock);
-                        return;
-                    }
-                    if (pre_method != "OPTIONS" && pre_is_api && !api_key_.empty()) {
-                        bool auth_ok = false;
-                        if (pre_auth.size() > 7 && to_lower_ascii(pre_auth.substr(0, 7)) == "bearer ") {
-                            auth_ok = HavenSecurity::constant_time_verify(pre_auth.substr(7), api_key_);
-                        }
-                        if (!auth_ok) {
-                            std::string unauth_body = "{\"ok\":false,\"error\":\"Unauthorized: valid Bearer token required\"}";
-                            std::string resp = "HTTP/1.1 401 Unauthorized\r\n"
-                                               "Content-Type: application/json; charset=utf-8\r\n"
-                                               "WWW-Authenticate: Bearer\r\n"
-                                               + pre_cors +
-                                               "Connection: close\r\n"
-                                               "Content-Length: " + std::to_string(unauth_body.length()) + "\r\n\r\n"
-                                               + unauth_body;
-                            send_all(sock, resp.c_str(), static_cast<int>(resp.length()));
-                            close_socket(sock);
-                            return;
-                        }
                     }
                 }
 
@@ -2719,20 +3411,15 @@ private:
         std::string host_hdr = get_http_header(raw_headers, "host");
         std::string origin_hdr = get_http_header(raw_headers, "origin");
         std::string auth_hdr = get_http_header(raw_headers, "authorization");
+        std::string cors_hdr = build_cors_headers(origin_hdr, host_hdr);
 
-        // DNS Rebinding defense when bound to loopback
-        if ((bind_host_ == "127.0.0.1" || bind_host_ == "localhost") && !is_loopback_host_header(host_hdr)) {
-            send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
-                               "{\"ok\":false,\"error\":\"Forbidden Host header\"}");
-            close_socket(sock);
+        if (!validate_http_access(sock, method, path, host_hdr, origin_hdr, auth_hdr, cors_hdr)) {
             return;
         }
 
-        std::string cors_hdr = build_cors_headers(origin_hdr);
-
-        // CORS Preflight (restricted strictly to trusted same-port loopback origins)
+        // CORS Preflight (restricted strictly to trusted origins)
         if (method == "OPTIONS") {
-            if (!origin_hdr.empty() && !is_trusted_origin(origin_hdr, port_)) {
+            if (!origin_hdr.empty() && !is_trusted_origin(origin_hdr, host_hdr)) {
                 send_http_response(sock, "403 Forbidden", "text/plain", "Untrusted CORS origin");
                 close_socket(sock);
                 return;
@@ -2745,42 +3432,6 @@ private:
             send_all(sock, resp.c_str(), static_cast<int>(resp.length()));
             close_socket(sock);
             return;
-        }
-
-        const bool is_api_route =
-            path.starts_with("/api/") ||
-            path.starts_with("/v1/") ||
-            path == "/completion" ||
-            path == "/props" || path.starts_with("/props?") ||
-            path == "/slots" || path.starts_with("/slots?");
-
-        // Cross-Origin browser CSRF / RCE guard on all API endpoints
-        if (is_api_route && !origin_hdr.empty() && !is_trusted_origin(origin_hdr, port_)) {
-            send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
-                               "{\"ok\":false,\"error\":\"Cross-origin API access blocked\"}");
-            close_socket(sock);
-            return;
-        }
-
-        // Optional Bearer API key authentication (via --api-key or HAVEN_API_KEY)
-        if (is_api_route && !api_key_.empty()) {
-            bool auth_ok = false;
-            if (auth_hdr.size() > 7 && to_lower_ascii(auth_hdr.substr(0, 7)) == "bearer ") {
-                auth_ok = HavenSecurity::constant_time_verify(auth_hdr.substr(7), api_key_);
-            }
-            if (!auth_ok) {
-                std::string unauth_body = "{\"ok\":false,\"error\":\"Unauthorized: valid Bearer token required\"}";
-                std::string resp = "HTTP/1.1 401 Unauthorized\r\n"
-                                   "Content-Type: application/json; charset=utf-8\r\n"
-                                   "WWW-Authenticate: Bearer\r\n"
-                                   + cors_hdr +
-                                   "Connection: close\r\n"
-                                   "Content-Length: " + std::to_string(unauth_body.length()) + "\r\n\r\n"
-                                   + unauth_body;
-                send_all(sock, resp.c_str(), static_cast<int>(resp.length()));
-                close_socket(sock);
-                return;
-            }
         }
 
         if (path == "/" || path == "/index.html") {
@@ -2798,14 +3449,15 @@ private:
             const auto& mems = haven_engine_.get_memory_engine().get_all_memories();
             size_t hmb_size = 0;
             try {
-                if (std::filesystem::exists("wwwroot/aura_vault.hmb")) {
-                    hmb_size = std::filesystem::file_size("wwwroot/aura_vault.hmb");
+                if (std::filesystem::exists(hmb_vault_path_)) {
+                    hmb_size = std::filesystem::file_size(hmb_vault_path_);
                 }
             } catch (...) {}
 
             std::string json = "{\"ok\":true,\"total_memories\":" + std::to_string(mems.size()) 
                              + ",\"binary_hmb_bytes\":" + std::to_string(hmb_size) 
-                             + ",\"vault_format\":\"64-bit Haven Memory Bank (.hmb)\",\"engine\":\"haven-cpp-v2.0-standalone\"}";
+                             + ",\"vault_path\":\"" + escape_json_string(hmb_vault_path_)
+                             + "\",\"vault_format\":\"64-bit Haven Memory Bank (.hmb)\",\"engine\":\"haven-cpp-v2.0-standalone\"}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
         else if (path.starts_with("/api/memories/search")) {
@@ -2879,7 +3531,7 @@ private:
                 for (int i = 0; i < 128; ++i) anchor.embedding[i] = std::sin((float)i * 0.05f) * 0.5f;
 
                 haven_engine_.add_memory(anchor);
-                haven_engine_.save_memories("wwwroot/aura_vault.hmb");
+                haven_engine_.save_memories(hmb_vault_path_);
                 haven_engine_.save_memories("wwwroot/memories.json");
 
                 std::string res_body = "{\"ok\":true,\"msg\":\"Memory inscribed into 64-bit Haven Memory Bank (.hmb)\"}";
@@ -2897,7 +3549,7 @@ private:
                     if (it->id == target_id) {
                         mems.erase(it);
                         haven_engine_.get_memory_engine().rebuild_contiguous_vector_matrix();
-                        haven_engine_.save_memories("wwwroot/aura_vault.hmb");
+                        haven_engine_.save_memories(hmb_vault_path_);
                         haven_engine_.save_memories("wwwroot/memories.json");
                         removed = true;
                         break;
@@ -2929,7 +3581,7 @@ private:
                         if (!content.empty()) m.text_content = content;
                         if (!category.empty()) m.category = category;
                         if (salience >= 0.0f) m.emotional_salience = std::clamp(salience, 0.0f, 1.0f);
-                        haven_engine_.save_memories("wwwroot/aura_vault.hmb");
+                        haven_engine_.save_memories(hmb_vault_path_);
                         haven_engine_.save_memories("wwwroot/memories.json");
                         updated = true;
                         break;
@@ -3168,17 +3820,21 @@ private:
             std::lock_guard<std::mutex> lock(engine_mutex_);
             std::string model_name = current_model_name_.empty() ? "haven-chat-v5.0.gguf" : current_model_name_;
             const auto& p = haven_engine_.get_sampler().get_params();
+            const uint32_t ctx_len = haven_engine_.get_config().max_context_length > 0
+                ? haven_engine_.get_config().max_context_length : 16384;
+            const bool spec_on = haven_engine_.is_speculative_enabled();
+            const bool vision_on = haven_engine_.has_vision();
 
             std::string json = "{"
                 "\"default_generation_settings\":{"
                     "\"id\":0,"
                     "\"id_task\":0,"
-                    "\"n_ctx\":16384,"
-                    "\"speculative\":false,"
+                    "\"n_ctx\":" + std::to_string(ctx_len) + ","
+                    "\"speculative\":" + std::string(spec_on ? "true" : "false") + ","
                     "\"is_processing\":false,"
                     "\"params\":{"
-                        "\"n_predict\":2048,"
-                        "\"seed\":-1,"
+                        "\"n_predict\":" + std::to_string(default_max_tokens_) + ","
+                        "\"seed\":" + std::to_string(sampler_seed_) + ","
                         "\"temperature\":" + std::to_string(p.temperature) + ","
                         "\"dynatemp_range\":0.0,"
                         "\"dynatemp_exponent\":1.0,"
@@ -3189,8 +3845,11 @@ private:
                         "\"xtc_probability\":0.0,"
                         "\"xtc_threshold\":0.1,"
                         "\"typ_p\":1.0,"
-                        "\"repeat_last_n\":64,"
+                        "\"repeat_last_n\":" + std::to_string(p.dry_penalty_last_n) + ","
                         "\"repeat_penalty\":" + std::to_string(p.repetition_penalty) + ","
+                        "\"dry_multiplier\":" + std::to_string(p.dry_multiplier) + ","
+                        "\"dry_base\":" + std::to_string(p.dry_base) + ","
+                        "\"dry_allowed_length\":" + std::to_string(p.dry_allowed_length) + ","
                         "\"presence_penalty\":0.0,"
                         "\"frequency_penalty\":0.0,"
                         "\"samplers\":[\"top_k\",\"top_p\",\"min_p\",\"temperature\"]"
@@ -3198,7 +3857,7 @@ private:
                 "},"
                 "\"total_slots\":1,"
                 "\"model_path\":\"" + escape_json_string(model_name) + "\","
-                "\"modalities\":{\"text\":true,\"vision\":false},"
+                "\"modalities\":{\"text\":true,\"vision\":" + std::string(vision_on ? "true" : "false") + "},"
                 "\"chat_template\":\"{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}\""
             "}";
 
@@ -3242,7 +3901,8 @@ private:
                         int count = 0;
                         {
                             std::lock_guard<std::mutex> lock(engine_mutex_);
-                            auto it = std::find(model_search_dirs_.begin(), model_search_dirs_.end(), req_dir);
+                            auto it = std::find_if(model_search_dirs_.begin(), model_search_dirs_.end(),
+                                                   [&](const std::string& ex) { return paths_refer_same_dir(ex, req_dir); });
                             if (it != model_search_dirs_.end()) {
                                 model_search_dirs_.erase(it);
                             }
@@ -3268,12 +3928,35 @@ private:
                         send_http_response(sock, "200 OK", "application/json; charset=utf-8", res, cors_hdr);
                     }
                 }
+            } else if (method == "DELETE") {
+                std::string req_dir = extract_json_string(body, "directory");
+                if (req_dir.empty()) req_dir = extract_json_string(body, "path");
+                bool removed = false;
+                if (!req_dir.empty()) {
+                    std::lock_guard<std::mutex> lock(engine_mutex_);
+                    auto it = std::find_if(model_search_dirs_.begin(), model_search_dirs_.end(),
+                                           [&](const std::string& ex) { return paths_refer_same_dir(ex, req_dir); });
+                    if (it != model_search_dirs_.end()) {
+                        model_search_dirs_.erase(it);
+                        save_model_dirs();
+                        removed = true;
+                    }
+                }
+                std::string res = "{\"ok\":" + std::string(removed ? "true" : "false")
+                                + ",\"directory\":\"" + escape_json_string(req_dir) + "\"}";
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8", res, cors_hdr);
             } else {
                 send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
                                    "{\"ok\":false,\"error\":\"Method not allowed\"}", cors_hdr);
             }
         }
         else if (path == "/v1/tools" || path == "/api/tools") {
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8",
+                                   "{\"object\":\"list\",\"disabled\":true,\"data\":[]}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
             const auto plugins = haven_engine_.get_plugin_manager().get_loaded_plugins();
             std::string json = "{\"object\":\"list\",\"data\":[";
             bool first = true;
@@ -3309,6 +3992,8 @@ private:
                         std::lock_guard<std::mutex> lock(engine_mutex_);
                         loaded_name = current_model_name_;
                         loaded_path = current_model_path_;
+                        saved_model_path_ = loaded_path;
+                        if (user_settings_loaded_) save_runtime_settings();
                     }
                     std::string json = "{\"ok\":true,\"status\":\"loaded\",\"model\":\"" + escape_json_string(loaded_name) 
                                      + "\",\"path\":\"" + escape_json_string(loaded_path) + "\"}";
@@ -3323,6 +4008,12 @@ private:
             handle_native_chat_completions(sock, request, cors_hdr);
         }
         else if (path == "/api/plugins") {
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8",
+                                   "{\"ok\":true,\"disabled\":true,\"total\":0,\"active_in_ram\":0,\"plugins\":[]}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
             const auto plugins = haven_engine_.get_plugin_manager().get_loaded_plugins();
             size_t active = haven_engine_.get_plugin_manager().get_active_plugin_count();
             std::string json = "{\"ok\":true,\"total\":" + std::to_string(plugins.size()) 
@@ -3357,6 +4048,12 @@ private:
             if (method != "POST") {
                 send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
                                    "{\"ok\":false,\"error\":\"POST required\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"Plugins are disabled in sandbox mode (--no-plugins).\"}", cors_hdr);
                 close_socket(sock);
                 return;
             }
@@ -3397,6 +4094,12 @@ private:
                 close_socket(sock);
                 return;
             }
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"Tool execution is disabled in sandbox mode (--no-plugins).\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
             std::string action = extract_json_string(body, "action");
             std::string payload = extract_json_string(body, "payload");
             std::string output;
@@ -3405,10 +4108,22 @@ private:
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
         else if (path == "/api/mcp/servers") {
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8",
+                                   "{\"ok\":true,\"disabled\":true,\"servers\":[]}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
             std::string json = haven_engine_.get_mcp_manager().get_servers_json();
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
         else if (path == "/api/mcp/tools") {
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8",
+                                   "{\"ok\":true,\"disabled\":true,\"tools\":[]}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
             std::string json = haven_engine_.get_mcp_manager().get_tools_json();
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
@@ -3416,6 +4131,12 @@ private:
             if (method != "POST") {
                 send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
                                    "{\"ok\":false,\"error\":\"POST required\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"MCP tool execution is disabled in sandbox mode (--no-plugins).\"}", cors_hdr);
                 close_socket(sock);
                 return;
             }
@@ -3435,6 +4156,12 @@ private:
                 close_socket(sock);
                 return;
             }
+            if (tpu_opts_.disable_plugins) {
+                send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"MCP reload is disabled in sandbox mode (--no-plugins).\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
             haven_engine_.get_mcp_manager().reload_all();
             std::string json = "{\"ok\":true,\"servers_count\":" + std::to_string(haven_engine_.get_mcp_manager().get_active_server_count()) + ",\"tools_count\":" + std::to_string(haven_engine_.get_mcp_manager().get_tool_count()) + "}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
@@ -3442,13 +4169,14 @@ private:
         else if (path == "/api/cluster/status") {
             std::ostringstream ss;
             ss << "{\"ok\":true,"
-               << "\"role\":\"" << (cluster_node_.get_role() == ClusterRole::COORDINATOR ? "coordinator" : "worker") << "\","
+               << "\"disabled\":" << (tpu_opts_.disable_cluster ? "true" : "false") << ","
+               << "\"role\":\"" << (tpu_opts_.disable_cluster ? "disabled" : (cluster_node_.get_role() == ClusterRole::COORDINATOR ? "coordinator" : "worker")) << "\","
                << "\"node_id\":" << cluster_node_.get_local_node_id() << ","
-               << "\"listen_port\":" << cluster_node_.get_listen_port() << ","
-               << "\"active\":" << (cluster_node_.is_active() ? "true" : "false") << ","
-               << "\"connected_nodes\":" << cluster_node_.get_nodes().size() << ","
-               << "\"invite_uri\":\"" << escape_json_string(cluster_node_.generate_invite_uri()) << "\","
-               << "\"has_token\":" << (!cluster_node_.get_cluster_token().empty() ? "true" : "false") << "}";
+               << "\"listen_port\":" << (tpu_opts_.disable_cluster ? 0 : cluster_node_.get_listen_port()) << ","
+               << "\"active\":" << (!tpu_opts_.disable_cluster && cluster_node_.is_active() ? "true" : "false") << ","
+               << "\"connected_nodes\":" << (tpu_opts_.disable_cluster ? 0 : cluster_node_.get_nodes().size()) << ","
+               << "\"invite_uri\":\"" << (tpu_opts_.disable_cluster ? "" : escape_json_string(cluster_node_.generate_invite_uri())) << "\","
+               << "\"has_token\":" << (!tpu_opts_.disable_cluster && !cluster_node_.get_cluster_token().empty() ? "true" : "false") << "}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", ss.str(), cors_hdr);
         }
         else if (path == "/api/cluster/token") {
@@ -3488,6 +4216,12 @@ private:
             if (method != "POST") {
                 send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
                                    "{\"ok\":false,\"error\":\"POST required\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
+            if (tpu_opts_.disable_cluster) {
+                send_http_response(sock, "403 Forbidden", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"Cluster transport is disabled (--no-cluster).\"}", cors_hdr);
                 close_socket(sock);
                 return;
             }
@@ -3534,59 +4268,132 @@ private:
                 send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
             }
         }
+        else if (path == "/api/kv/prune") {
+            if (method != "POST") {
+                send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"POST required\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
+            std::lock_guard<std::mutex> lock(engine_mutex_);
+            const size_t pruned = haven_engine_.prune_kv_cache();
+            const int cur_len = haven_engine_.get_kv_cache().get_current_length();
+            std::string json = "{\"ok\":true,\"pruned_entries\":" + std::to_string(pruned)
+                             + ",\"current_length\":" + std::to_string(cur_len) + "}";
+            send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
+        }
+        else if (path == "/api/settings/reset") {
+            if (method != "POST") {
+                send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"POST required\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
+            std::lock_guard<std::mutex> lock(engine_mutex_);
+            reset_runtime_defaults();
+            save_persona();
+            save_runtime_settings();
+            send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_settings_json(), cors_hdr);
+        }
+        else if (path == "/api/personas/activate") {
+            if (method != "POST") {
+                send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"POST required\"}", cors_hdr);
+                close_socket(sock);
+                return;
+            }
+            std::lock_guard<std::mutex> lock(engine_mutex_);
+            std::string target_id = extract_json_string(body, "id");
+            if (activate_persona_by_id(target_id)) {
+                save_persona();
+                save_runtime_settings();
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
+            } else {
+                send_http_response(sock, "404 Not Found", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"Persona profile not found\"}", cors_hdr);
+            }
+        }
+        else if (path == "/api/personas" || path.starts_with("/api/personas?")) {
+            std::lock_guard<std::mutex> lock(engine_mutex_);
+            if (method == "GET") {
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
+            } else if (method == "POST") {
+                HavenJson parsed;
+                const bool ok_obj = HavenJson::parse(body, parsed) && parsed.is_object();
+                std::string name = ok_obj ? parsed.get_string("name") : extract_json_string(body, "name");
+                std::string raw_id = ok_obj ? parsed.get_string("id") : extract_json_string(body, "id");
+                std::string id = sanitize_persona_id(raw_id, name);
+                if (id.empty() || name.empty()) {
+                    send_http_response(sock, "400 Bad Request", "application/json; charset=utf-8",
+                                       "{\"ok\":false,\"error\":\"Persona name is required.\"}", cors_hdr);
+                } else {
+                    CustomPersonaProfile prof;
+                    prof.id = id;
+                    prof.name = name;
+                    prof.badge = ok_obj ? parsed.get_string("badge") : extract_json_string(body, "badge");
+                    if (prof.badge.empty()) {
+                        prof.badge = std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(name[0]))));
+                    }
+                    prof.system_prompt = ok_obj ? parsed.get_string("system_prompt") : extract_json_string(body, "system_prompt");
+                    prof.greeting = ok_obj ? parsed.get_string("greeting") : extract_json_string(body, "greeting");
+                    if (ok_obj) {
+                        if (const HavenJson* v = parsed.find("think"); v && v->is_bool()) prof.think = v->as_bool();
+                        if (const HavenJson* v = parsed.find("enable_tools"); v && v->is_bool()) prof.enable_tools = v->as_bool();
+                        if (const HavenJson* v = parsed.find("suppress_asterisks"); v && v->is_bool()) prof.suppress_asterisks = v->as_bool();
+                    }
+                    bool replaced = false;
+                    for (auto& existing : custom_personas_) {
+                        if (existing.id == prof.id) {
+                            existing = prof;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) custom_personas_.push_back(prof);
+                    save_custom_personas();
+
+                    bool do_activate = false;
+                    if (ok_obj) {
+                        if (const HavenJson* v = parsed.find("activate"); v && v->is_bool()) do_activate = v->as_bool();
+                    }
+                    if (do_activate || active_persona_id_ == prof.id) {
+                        activate_persona_by_id(prof.id);
+                        save_persona();
+                        save_runtime_settings();
+                    }
+                    send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
+                }
+            } else if (method == "DELETE") {
+                std::string del_id = extract_json_string(body, "id");
+                if (del_id.empty()) {
+                    size_t qpos = path.find("?id=");
+                    if (qpos != std::string::npos) del_id = url_decode(path.substr(qpos + 4));
+                }
+                auto it = std::find_if(custom_personas_.begin(), custom_personas_.end(),
+                                       [&](const CustomPersonaProfile& p) { return p.id == del_id; });
+                if (it != custom_personas_.end()) {
+                    custom_personas_.erase(it);
+                    save_custom_personas();
+                    if (active_persona_id_ == del_id) {
+                        activate_persona_by_id("none");
+                        save_persona();
+                        save_runtime_settings();
+                    }
+                }
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
+            } else {
+                send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
+                                   "{\"ok\":false,\"error\":\"Method not allowed\"}", cors_hdr);
+            }
+        }
         else if (path == "/api/settings") {
             std::lock_guard<std::mutex> lock(engine_mutex_);
             if (method == "POST") {
-                // Update sampler parameters (clamped to safe numerical bounds)
-                std::string temp_str = extract_json_scalar(body, "temperature");
-                if (!temp_str.empty()) try { haven_engine_.get_sampler().get_params().temperature = std::clamp(std::stof(temp_str), 0.0f, 5.0f); } catch (...) {}
-                
-                std::string top_p_str = extract_json_scalar(body, "top_p");
-                if (!top_p_str.empty()) try { haven_engine_.get_sampler().get_params().top_p = std::clamp(std::stof(top_p_str), 0.01f, 1.0f); } catch (...) {}
-
-                std::string top_k_str = extract_json_scalar(body, "top_k");
-                if (!top_k_str.empty()) try { haven_engine_.get_sampler().get_params().top_k = std::clamp(std::stoi(top_k_str), 1, 10000); } catch (...) {}
-
-                std::string min_p_str = extract_json_scalar(body, "min_p");
-                if (!min_p_str.empty()) try { haven_engine_.get_sampler().get_params().min_p = std::clamp(std::stof(min_p_str), 0.0f, 1.0f); } catch (...) {}
-
-                std::string rep_str = extract_json_scalar(body, "repetition_penalty");
-                if (!rep_str.empty()) try { haven_engine_.get_sampler().get_params().repetition_penalty = std::clamp(std::stof(rep_str), 0.5f, 5.0f); } catch (...) {}
-
-                // Update persona parameters
-                std::string comp_name = extract_json_string(body, "companion_name");
-                if (!comp_name.empty()) companion_name_ = comp_name;
-
-                std::string comp_avatar = extract_json_string(body, "companion_avatar");
-                if (!comp_avatar.empty()) companion_avatar_ = comp_avatar;
-
-                std::string u_name = extract_json_string(body, "user_name");
-                if (!u_name.empty()) user_name_ = u_name;
-
-                std::string sys_persona = extract_json_string(body, "system_persona");
-                if (!sys_persona.empty()) system_persona_ = sys_persona;
-
-                std::string greeting = extract_json_string(body, "persona_greeting");
-                if (!greeting.empty()) persona_greeting_ = greeting;
-
+                apply_settings_json(body);
                 save_persona();
+                save_runtime_settings();
             }
-
-            const auto& p = haven_engine_.get_sampler().get_params();
-            std::string json = std::string("{\"ok\":true,")
-                             + "\"companion_name\":\"" + escape_json_string(companion_name_) + "\","
-                             + "\"companion_avatar\":\"" + escape_json_string(companion_avatar_) + "\","
-                             + "\"user_name\":\"" + escape_json_string(user_name_) + "\","
-                             + "\"system_persona\":\"" + escape_json_string(system_persona_) + "\","
-                             + "\"persona_greeting\":\"" + escape_json_string(persona_greeting_) + "\","
-                             + "\"temperature\":" + std::to_string(p.temperature) + ","
-                             + "\"top_p\":" + std::to_string(p.top_p) + ","
-                             + "\"top_k\":" + std::to_string(p.top_k) + ","
-                             + "\"min_p\":" + std::to_string(p.min_p) + ","
-                             + "\"repetition_penalty\":" + std::to_string(p.repetition_penalty) + ","
-                             + "\"model\":\"" + escape_json_string(current_model_name_.empty() ? "haven-chat-v5.0.gguf" : current_model_name_) + "\","
-                             + "\"plugins_count\":" + std::to_string(haven_engine_.get_plugin_manager().get_plugin_count()) + "}";
-            send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
+            send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_settings_json(), cors_hdr);
         }
         else {
             // Static file delivery with strict canonical root containment
@@ -3612,8 +4419,10 @@ private:
             if (rel_low.ends_with(".hmb") || rel_low.ends_with(".tmp") ||
                 base_low.starts_with(".") || rel_low.find("/.") != std::string::npos ||
                 base_low == "memories.json" || base_low == "persona.json" ||
+                base_low == "personas.json" ||
                 base_low == "models_config.json" || base_low == "knowledge_graph.json" ||
-                base_low == "mcp_servers.json" || base_low == "discord_config.json") {
+                base_low == "mcp_servers.json" || base_low == "discord_config.json" ||
+                base_low == "runtime_settings.json") {
                 send_http_response(sock, "403 Forbidden", "text/plain", "Forbidden");
                 close_socket(sock);
                 return;
@@ -3748,6 +4557,23 @@ int main(int argc, char** argv) {
     if (const char* env_cache = std::getenv("HAVEN_PJRT_CACHE_DIR"); env_cache && *env_cache) {
         tpu_opts.pjrt_cache_dir = env_cache;
     }
+    if (const char* env_np = std::getenv("HAVEN_NO_PLUGINS"); env_np && (std::string(env_np) == "1" || std::string(env_np) == "true")) {
+        tpu_opts.disable_plugins = true;
+    }
+    if (const char* env_nc = std::getenv("HAVEN_NO_CLUSTER"); env_nc && (std::string(env_nc) == "1" || std::string(env_nc) == "true")) {
+        tpu_opts.disable_cluster = true;
+    }
+    if (const char* env_orig = std::getenv("HAVEN_ALLOW_ORIGINS"); env_orig && *env_orig) {
+        std::stringstream ss(env_orig);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            size_t f = item.find_first_not_of(" \t");
+            size_t l = item.find_last_not_of(" \t");
+            if (f != std::string::npos && l != std::string::npos) {
+                tpu_opts.allowed_origins.push_back(item.substr(f, l - f + 1));
+            }
+        }
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -3758,7 +4584,9 @@ int main(int argc, char** argv) {
                       << "  --host, --bind <ip>       Bind IP address (default: 127.0.0.1; use 0.0.0.0 for LAN)\n"
                       << "  --port <port>             HTTP server port (default: 11436)\n"
                       << "  --api-key <key>           Require Authorization: Bearer <key> on API routes (or HAVEN_API_KEY)\n"
+                      << "  --allow-origin <url>      Additional trusted browser Origin for CORS/API access\n"
                       << "  --model <path>            GGUF or MLX model path to load\n"
+                      << "  --hmb <vault.hmb>         Shared 64-bit HMB vault path (or HAVEN_HMB_PATH; default: wwwroot/aura_vault.hmb)\n"
                       << "  --persona <none|aura>     Default system persona when no system message is sent (default: none)\n"
                       << "  --tpu, --tpu-onchip       Serve dense/MoE transformers on Cloud TPU (libtpu.so) or auto-fallback CUDA\n"
                       << "  --gpu, --cuda             Serve on NVIDIA CUDA GPU (native zero-compile CUDA if compiled, else PJRT)\n"
@@ -3774,11 +4602,14 @@ int main(int argc, char** argv) {
                       << "  --tpu-host-emb            Use host-side embedding lookup instead of on-chip gather\n"
                       << "  --pjrt, --libtpu <path>   Explicit path to libtpu.so or xla_cuda_plugin.so (optional)\n"
                       << "  --pjrt-cache <dir>        Persistent compiled PJRT disk cache dir (\"off\" disables; default ~/.cache/haven-cpp/pjrt)\n"
-                      << "  --cluster-host [port]     Run as cluster coordinator on [port] (default: HTTP_PORT + 2)\n"
+                      << "  --cluster-host [port]     Run as cluster coordinator on [port] (default: HTTP_PORT + 2, avoids 11440)\n"
                       << "  --cluster-join <invite>   Join remote cluster using haven://cluster URI or IP\n"
                       << "  --cluster-port <port>     Coordinator port to join (default: 11438)\n"
                       << "  --cluster-token <key>     256-bit cryptographic pairing token\n"
                       << "  --node-id <id>            Cluster node ID (default: 0 coordinator, 1 worker)\n"
+                      << "  --no-plugins              Sandbox mode: skip plugin DLL discovery & hard-block tool/MCP execution (or HAVEN_NO_PLUGINS=1)\n"
+                      << "  --no-cluster              Disable cluster coordinator/worker socket listener (or HAVEN_NO_CLUSTER=1)\n"
+                      << "  --sandbox                 Shorthand for --no-plugins --no-cluster (pure isolated LLM backend)\n"
                       << "  --help, -h                Show this help message\n";
             return 0;
         } else if ((arg == "--host" || arg == "--bind") && i + 1 < argc) {
@@ -3789,6 +4620,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
             api_key = argv[++i];
+        } else if (arg == "--allow-origin" && i + 1 < argc) {
+            std::string orig = argv[++i];
+            if (!orig.empty()) tpu_opts.allowed_origins.push_back(orig);
         } else if (arg == "--tpu" || arg == "--tpu-onchip") {
             tpu_opts.enable_onchip = true;
         } else if (arg == "--gpu" || arg == "--cuda") {
@@ -3858,6 +4692,8 @@ int main(int argc, char** argv) {
             port = static_cast<int>(p);
         } else if (arg == "--model" && i + 1 < argc) {
             model_arg = argv[++i];
+        } else if ((arg == "--hmb" || arg == "--vault") && i + 1 < argc) {
+            tpu_opts.hmb_path = argv[++i];
         } else if (arg == "--persona" && i + 1 < argc) {
             std::string p = argv[++i];
             if (p == "aura" || p == "none" || p == "default") {
@@ -3866,6 +4702,13 @@ int main(int argc, char** argv) {
                 std::cerr << "[HavenServer] Invalid --persona value (expected: none | aura).\n";
                 return 1;
             }
+        } else if (arg == "--no-plugins") {
+            tpu_opts.disable_plugins = true;
+        } else if (arg == "--no-cluster") {
+            tpu_opts.disable_cluster = true;
+        } else if (arg == "--sandbox") {
+            tpu_opts.disable_plugins = true;
+            tpu_opts.disable_cluster = true;
         } else if (arg == "--cluster-host") {
             is_worker = false;
             if (i + 1 < argc && argv[i+1][0] != '-') {

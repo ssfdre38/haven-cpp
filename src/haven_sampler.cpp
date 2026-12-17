@@ -152,6 +152,44 @@ uint32_t PersonaSampler::sample(
         }
     }
 
+    // 1.5. DRY (Don't Repeat Yourself) Exponential Sequence Penalty
+    if (params_.dry_multiplier > 0.0f && recent_tokens.size() >= 2) {
+        const size_t n_tok = recent_tokens.size();
+        const size_t max_lookback = std::min(n_tok, static_cast<size_t>(std::max(1, params_.dry_penalty_last_n)));
+        const size_t win_start = n_tok - max_lookback;
+        const int allowed_len = std::max(1, params_.dry_allowed_length);
+        const float dry_base = std::max(1.0f, params_.dry_base);
+        const uint32_t tail_tok = recent_tokens.back();
+
+        std::unordered_map<uint32_t, int> best_match_by_next;
+        // Scan earlier occurrences of tail_tok strictly before the final index
+        for (size_t j = win_start; j + 1 < n_tok; ++j) {
+            if (recent_tokens[j] != tail_tok) continue;
+            int match_len = 1;
+            const size_t max_back = std::min(j - win_start, static_cast<size_t>(63));
+            for (size_t k = 1; k <= max_back; ++k) {
+                if (recent_tokens[j - k] == recent_tokens[n_tok - 1 - k]) {
+                    match_len++;
+                } else {
+                    break;
+                }
+            }
+            if (match_len >= allowed_len) {
+                const uint32_t cand = recent_tokens[j + 1];
+                if (cand < vocab_size && !is_exempt_control(cand)) {
+                    auto it = best_match_by_next.find(cand);
+                    if (it == best_match_by_next.end() || match_len > it->second) {
+                        best_match_by_next[cand] = match_len;
+                    }
+                }
+            }
+        }
+        for (const auto& [cand, mlen] : best_match_by_next) {
+            const float exp_pow = static_cast<float>(std::min(mlen - allowed_len, 16));
+            logits[cand] -= params_.dry_multiplier * std::pow(dry_base, exp_pow);
+        }
+    }
+
     // 2. Opt-In Aura Companion Anti-Stutter & Stage-Direction Penalties (disabled by default to preserve digits like 100/110, *, -, code, & thinking)
     if (params_.enable_persona_penalties && !recent_tokens.empty()) {
         const size_t n_tokens = recent_tokens.size();

@@ -33,6 +33,7 @@ public:
     
     // Penalizes robotic/corporate token sequences in real-time
     void add_anti_robotic_penalty(uint32_t token_id, float penalty_strength);
+    void clear_anti_robotic_penalties() { token_penalties_.clear(); }
 
     // Samples next token from raw model logits with persona steering
     uint32_t sample(

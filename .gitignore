@@ -35,7 +35,15 @@ models_config.json
 wwwroot/models_config.json
 mcp_servers.json
 wwwroot/mcp_servers.json
+persona.json
+wwwroot/persona.json
+personas.json
+wwwroot/personas.json
+runtime_settings.json
+wwwroot/runtime_settings.json
 wwwroot/*.hmb
+webui/node_modules/
+webui/dist/
 
 # User Generated Media & Uploads (Preserved Locally)
 wwwroot/uploads/*.png
