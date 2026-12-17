@@ -154,6 +154,7 @@ public:
             std::string err;
             load_model_internal(path_to_load, err);
         }
+        refresh_status_snapshot();
 
         if (tpu_opts_.disable_cluster) {
             std::cout << "[HavenServer] Cluster transport disabled (--no-cluster).\n" << std::flush;
@@ -248,6 +249,75 @@ private:
     bool cuda_native_active_ = false;
     std::atomic<bool> tpu_scheduler_active_{false};
     std::mutex engine_mutex_;
+    struct StatusSnapshot {
+        bool model_loaded = false;
+        bool cuda_active = false;
+        bool tpu_active = false;
+        bool mlx_active = false;
+        bool vision_active = false;
+        int tpu_slots = 1;
+        int tpu_reps = 0;
+        int tpu_batch_cap = 0;
+        bool tpu_i8 = false;
+        bool tpu_onchip_emb = false;
+        double tpu_hbm_gb = 0.0;
+        double tpu_last_ms = 0.0;
+        std::string tpu_platform;
+        size_t memory_count = 0;
+        std::string default_persona = "none";
+        std::string current_model_name;
+        std::string current_model_path;
+        uintmax_t mlx_total_bytes = 0;
+        std::string mlx_size_formatted = "0 B";
+        std::vector<std::string> model_search_dirs;
+        std::string cached_settings_json = "{}";
+        std::string cached_intelligence_json = "{\"loaded\":false,\"message\":\"No model profiled yet.\"}";
+        std::string cached_personas_json = "{\"ok\":true,\"active_persona_id\":\"none\",\"personas\":[]}";
+    };
+    mutable std::mutex status_mtx_;
+    StatusSnapshot status_snap_;
+    std::atomic<bool> inference_busy_{false};
+
+    // Refresh lightweight read-only snapshot (always called from ctor or while holding engine_mutex_)
+    // so /health, /api/telemetry, /v1/models, /api/settings (GET), /api/personas (GET), /api/intelligence,
+    // and /api/memories/stats respond in <1ms even during long CPU/GPU token generation.
+    void refresh_status_snapshot() {
+        StatusSnapshot snap;
+        snap.model_loaded = model_loaded_;
+        snap.cuda_active = cuda_native_active_;
+        snap.tpu_active = tpu_onchip_active_;
+        snap.mlx_active = is_mlx_active_;
+        snap.vision_active = haven_engine_.has_vision();
+        if (snap.tpu_active) {
+            const auto& tc = tpu_gemma4_.get_config();
+            const auto& tm = tpu_gemma4_.get_metrics();
+            snap.tpu_slots = tc.batch_size;
+            snap.tpu_reps = tc.num_replicas;
+            snap.tpu_batch_cap = tc.batch_size;
+            snap.tpu_i8 = tc.use_int8_weights;
+            snap.tpu_onchip_emb = tc.use_onchip_embeddings;
+            snap.tpu_hbm_gb = static_cast<double>(tm.total_hbm_weight_bytes) / (1024.0 * 1024.0 * 1024.0);
+            snap.tpu_last_ms = tm.last_exec_ms;
+            snap.tpu_platform = tpu_backend_.get_platform_name();
+        }
+        snap.memory_count = haven_engine_.get_memory_engine().get_all_memories().size();
+        snap.default_persona = tpu_opts_.default_persona;
+        snap.current_model_name = current_model_name_;
+        snap.current_model_path = current_model_path_;
+        if (snap.mlx_active) {
+            snap.mlx_total_bytes = mlx_engine_.get_metadata().total_bytes;
+            snap.mlx_size_formatted = mlx_engine_.get_metadata().size_formatted;
+        }
+        snap.model_search_dirs = model_search_dirs_;
+        snap.cached_settings_json = build_settings_json();
+        snap.cached_intelligence_json = has_active_plan_
+            ? HavenModelIntelligence::to_json(active_plan_, module_loader_.get_active_module_ids())
+            : "{\"loaded\":false,\"message\":\"No model profiled yet.\"}";
+        snap.cached_personas_json = build_personas_json();
+
+        std::lock_guard<std::mutex> slk(status_mtx_);
+        status_snap_ = std::move(snap);
+    }
     std::vector<uint32_t> cached_tokens_;
     std::vector<uint64_t> cached_token_sigs_;
     struct CachedVisionEntry {
@@ -614,6 +684,7 @@ private:
         if (!haven_engine_.load_model(target_path)) {
             err_out = "Failed to load GGUF file: " + target_path;
             model_loaded_ = false;
+            refresh_status_snapshot();
             return false;
         }
         haven_engine_.set_exact_projection_mask(saved_exact_mask_);
@@ -750,6 +821,7 @@ private:
                           << ") — using AVX2 CPU.\n" << std::flush;
             }
         }
+        refresh_status_snapshot();
         return true;
     }
 
@@ -784,6 +856,7 @@ private:
                 cached_tokens_.clear();
                 cached_token_sigs_.clear();
                 vision_cache_.clear();
+                refresh_status_snapshot();
                 return true;
             } else {
                 return false;
@@ -823,35 +896,49 @@ private:
     }
 
     std::string get_models_json() {
-        std::lock_guard<std::mutex> lock(engine_mutex_);
+        std::string cur_model_name;
+        std::string cur_model_path;
+        bool mlx_active = false;
+        uintmax_t mlx_bytes = 0;
+        std::string mlx_size_str = "0 B";
+        std::vector<std::string> search_dirs;
+        {
+            std::lock_guard<std::mutex> slk(status_mtx_);
+            cur_model_name = status_snap_.current_model_name;
+            cur_model_path = status_snap_.current_model_path;
+            mlx_active = status_snap_.mlx_active;
+            mlx_bytes = status_snap_.mlx_total_bytes;
+            mlx_size_str = status_snap_.mlx_size_formatted;
+            search_dirs = status_snap_.model_search_dirs;
+        }
         std::set<std::string> seen;
         std::string data_json = "[";
         bool first = true;
 
-        if (!current_model_name_.empty()) {
-            seen.insert(current_model_name_);
+        if (!cur_model_name.empty()) {
+            seen.insert(cur_model_name);
             std::error_code ec;
             uintmax_t sz = 0;
             std::string size_str = "0 B";
-            std::string format_str = is_mlx_active_ ? "mlx" : "gguf";
-            std::string owned_by_str = is_mlx_active_ ? "apple-mlx" : "sovereign";
+            std::string format_str = mlx_active ? "mlx" : "gguf";
+            std::string owned_by_str = mlx_active ? "apple-mlx" : "sovereign";
 
-            if (is_mlx_active_) {
-                sz = mlx_engine_.get_metadata().total_bytes;
-                size_str = mlx_engine_.get_metadata().size_formatted;
+            if (mlx_active) {
+                sz = mlx_bytes;
+                size_str = mlx_size_str;
             } else {
-                if (std::filesystem::exists(current_model_path_, ec)) {
-                    sz = std::filesystem::file_size(current_model_path_, ec);
+                if (std::filesystem::exists(cur_model_path, ec)) {
+                    sz = std::filesystem::file_size(cur_model_path, ec);
                 }
                 size_str = format_bytes(sz);
             }
 
-            std::string model_id = current_model_name_;
+            std::string model_id = cur_model_name;
             if (model_id.ends_with(".gguf")) model_id = model_id.substr(0, model_id.length() - 5);
 
             data_json += "{"
                 "\"id\":\"" + escape_json_string(model_id) + "\","
-                "\"filename\":\"" + escape_json_string(current_model_name_) + "\","
+                "\"filename\":\"" + escape_json_string(cur_model_name) + "\","
                 "\"object\":\"model\","
                 "\"owned_by\":\"" + owned_by_str + "\","
                 "\"format\":\"" + format_str + "\","
@@ -862,7 +949,7 @@ private:
             first = false;
         }
 
-        for (const auto& dir : model_search_dirs_) {
+        for (const auto& dir : search_dirs) {
             std::error_code ec;
             if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) continue;
 
@@ -888,7 +975,7 @@ private:
                             "\"format\":\"mlx\","
                             "\"size\":\"" + meta.size_formatted + "\","
                             "\"size_bytes\":" + std::to_string(meta.total_bytes) + ","
-                            "\"active\":" + std::string((is_mlx_active_ && current_model_path_ == subdir) ? "true" : "false") +
+                            "\"active\":" + std::string((mlx_active && cur_model_path == subdir) ? "true" : "false") +
                         "}";
                         first = false;
                     }
@@ -915,7 +1002,7 @@ private:
                             "\"format\":\"gguf\","
                             "\"size\":\"" + size_str + "\","
                             "\"size_bytes\":" + std::to_string(sz) + ","
-                            "\"active\":" + std::string((!is_mlx_active_ && fname == current_model_name_) ? "true" : "false") +
+                            "\"active\":" + std::string((!mlx_active && fname == cur_model_name) ? "true" : "false") +
                         "}";
                         first = false;
                     }
@@ -927,14 +1014,18 @@ private:
     }
 
     std::string get_model_directories_json() {
-        std::lock_guard<std::mutex> lock(engine_mutex_);
+        std::vector<std::string> search_dirs;
+        {
+            std::lock_guard<std::mutex> slk(status_mtx_);
+            search_dirs = status_snap_.model_search_dirs;
+        }
         std::string dirs_json = "[";
-        for (size_t i = 0; i < model_search_dirs_.size(); ++i) {
+        for (size_t i = 0; i < search_dirs.size(); ++i) {
             if (i > 0) dirs_json += ",";
-            dirs_json += "\"" + escape_json_string(model_search_dirs_[i]) + "\"";
+            dirs_json += "\"" + escape_json_string(search_dirs[i]) + "\"";
         }
         dirs_json += "]";
-        std::string active = model_search_dirs_.empty() ? "" : model_search_dirs_[0];
+        std::string active = search_dirs.empty() ? "" : search_dirs[0];
         return "{\"ok\":true,\"active_directory\":\"" + escape_json_string(active) + "\",\"directories\":" + dirs_json + "}";
     }
 
@@ -2193,6 +2284,16 @@ private:
             return;
         }
         std::lock_guard<std::mutex> lock(engine_mutex_);
+        struct BusyGuard {
+            HavenMicroServer* self;
+            explicit BusyGuard(HavenMicroServer* s) : self(s) {
+                self->inference_busy_.store(true, std::memory_order_release);
+            }
+            ~BusyGuard() {
+                self->inference_busy_.store(false, std::memory_order_release);
+                self->refresh_status_snapshot();
+            }
+        } busy_guard{this};
         if (!model_loaded_) {
             std::string err_body = "{\"error\":{\"message\":\"No model loaded in Haven Sovereign Engine. Pass a model path on startup.\",\"type\":\"sovereign_engine_error\"}}";
             send_http_response(client_sock, "503 Service Unavailable", "application/json; charset=utf-8", err_body, cors_hdr);
@@ -3445,8 +3546,11 @@ private:
         }
 
         if (path == "/api/memories/stats" || path == "/api/stats") {
-            std::lock_guard<std::mutex> lock(engine_mutex_);
-            const auto& mems = haven_engine_.get_memory_engine().get_all_memories();
+            size_t mem_total = 0;
+            {
+                std::lock_guard<std::mutex> slk(status_mtx_);
+                mem_total = status_snap_.memory_count;
+            }
             size_t hmb_size = 0;
             try {
                 if (std::filesystem::exists(hmb_vault_path_)) {
@@ -3454,7 +3558,7 @@ private:
                 }
             } catch (...) {}
 
-            std::string json = "{\"ok\":true,\"total_memories\":" + std::to_string(mems.size()) 
+            std::string json = "{\"ok\":true,\"total_memories\":" + std::to_string(mem_total) 
                              + ",\"binary_hmb_bytes\":" + std::to_string(hmb_size) 
                              + ",\"vault_path\":\"" + escape_json_string(hmb_vault_path_)
                              + "\",\"vault_format\":\"64-bit Haven Memory Bank (.hmb)\",\"engine\":\"haven-cpp-v2.0-standalone\"}";
@@ -3533,6 +3637,7 @@ private:
                 haven_engine_.add_memory(anchor);
                 haven_engine_.save_memories(hmb_vault_path_);
                 haven_engine_.save_memories("wwwroot/memories.json");
+                refresh_status_snapshot();
 
                 std::string res_body = "{\"ok\":true,\"msg\":\"Memory inscribed into 64-bit Haven Memory Bank (.hmb)\"}";
                 send_http_response(sock, "200 OK", "application/json; charset=utf-8", res_body, cors_hdr);
@@ -3552,6 +3657,7 @@ private:
                         haven_engine_.save_memories(hmb_vault_path_);
                         haven_engine_.save_memories("wwwroot/memories.json");
                         removed = true;
+                        refresh_status_snapshot();
                         break;
                     }
                 }
@@ -3595,35 +3701,12 @@ private:
             }
         }
         else if (path == "/api/telemetry") {
-            size_t mem_count = 0;
-            bool cuda_active = false;
-            bool mlx_active = false;
-            bool tpu_active = false;
-            int tpu_reps = 0;
-            int tpu_batch_cap = 0;
-            bool tpu_i8 = false;
-            bool tpu_onchip_emb = false;
-            double tpu_hbm_gb = 0.0;
-            double tpu_last_ms = 0.0;
-            std::string tpu_plat;
+            StatusSnapshot snap;
             {
-                std::lock_guard<std::mutex> lock(engine_mutex_);
-                mem_count = haven_engine_.get_memory_engine().get_all_memories().size();
-                cuda_active = cuda_native_active_;
-                mlx_active = is_mlx_active_;
-                tpu_active = tpu_onchip_active_;
-                if (tpu_active) {
-                    const auto& tc = tpu_gemma4_.get_config();
-                    const auto& tm = tpu_gemma4_.get_metrics();
-                    tpu_reps = tc.num_replicas;
-                    tpu_batch_cap = tc.batch_size;
-                    tpu_i8 = tc.use_int8_weights;
-                    tpu_onchip_emb = tc.use_onchip_embeddings;
-                    tpu_hbm_gb = static_cast<double>(tm.total_hbm_weight_bytes) / (1024.0 * 1024.0 * 1024.0);
-                    tpu_last_ms = tm.last_exec_ms;
-                    tpu_plat = tpu_backend_.get_platform_name();
-                }
+                std::lock_guard<std::mutex> slk(status_mtx_);
+                snap = status_snap_;
             }
+            const bool is_busy = inference_busy_.load(std::memory_order_acquire);
             size_t img_count = 0;
             try {
                 if (std::filesystem::exists("wwwroot/uploads")) {
@@ -3633,30 +3716,31 @@ private:
                 }
             } catch (...) {}
 
-            std::string active_backend = cuda_active
+            std::string active_backend = snap.cuda_active
                 ? "cuda_native"
-                : (tpu_active
+                : (snap.tpu_active
                     ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
-                    : (mlx_active ? "apple_mlx" : "cpu_avx2"));
+                    : (snap.mlx_active ? "apple_mlx" : "cpu_avx2"));
             TpuSchedulerStats sstats = tpu_scheduler_active_.load(std::memory_order_relaxed)
                 ? tpu_scheduler_.get_stats() : TpuSchedulerStats{};
             std::string json = "{\"ok\":true,\"status\":\"sovereign_online\",\"engine\":\"haven-cpp-v2.0\",\"active_backend\":\"" + active_backend
-                             + "\",\"tpu_onchip_active\":" + std::string(tpu_active ? "true" : "false")
-                             + ",\"tpu_replicas\":" + std::to_string(tpu_reps)
-                             + ",\"tpu_batch_capacity\":" + std::to_string(tpu_batch_cap)
+                             + "\",\"busy\":" + std::string(is_busy ? "true" : "false")
+                             + ",\"tpu_onchip_active\":" + std::string(snap.tpu_active ? "true" : "false")
+                             + ",\"tpu_replicas\":" + std::to_string(snap.tpu_reps)
+                             + ",\"tpu_batch_capacity\":" + std::to_string(snap.tpu_batch_cap)
                              + ",\"tpu_active_slots\":" + std::to_string(sstats.active_slots)
                              + ",\"tpu_queued_requests\":" + std::to_string(sstats.queued_requests)
                              + ",\"tpu_avg_batch_size\":" + std::to_string(sstats.avg_batch_utilization)
                              + ",\"tpu_total_tokens_generated\":" + std::to_string(sstats.total_tokens_generated)
-                             + ",\"tpu_precision\":\"" + std::string(tpu_active ? (tpu_i8 ? "W8A16-INT8" : "BF16") : "none")
-                             + "\",\"tpu_onchip_embeddings\":" + std::string(tpu_onchip_emb ? "true" : "false")
-                             + ",\"tpu_hbm_weight_gb\":" + std::to_string(tpu_hbm_gb)
-                             + ",\"tpu_last_exec_ms\":" + std::to_string(tpu_last_ms)
-                             + ",\"tpu_platform\":\"" + escape_json_string(tpu_plat)
+                             + ",\"tpu_precision\":\"" + std::string(snap.tpu_active ? (snap.tpu_i8 ? "W8A16-INT8" : "BF16") : "none")
+                             + "\",\"tpu_onchip_embeddings\":" + std::string(snap.tpu_onchip_emb ? "true" : "false")
+                             + ",\"tpu_hbm_weight_gb\":" + std::to_string(snap.tpu_hbm_gb)
+                             + ",\"tpu_last_exec_ms\":" + std::to_string(snap.tpu_last_ms)
+                             + ",\"tpu_platform\":\"" + escape_json_string(snap.tpu_platform)
                              + "\",\"vault_format\":\"64-bit Haven Memory Bank (.hmb)\",\"cpu_arch\":\"AVX2+FMA3\",\"memory_count\":"
-                             + std::to_string(mem_count) + ",\"gallery_images\":" + std::to_string(img_count)
-                             + ",\"backends\":{\"llm\":\"" + (tpu_active ? "TPU Trillium On-Chip HBM3" : "Haven Native AVX2")
-                             + "\",\"diffusion\":\"127.0.0.1:8085 (DreamShaper8 LCM)\"}}";
+                             + std::to_string(snap.memory_count) + ",\"gallery_images\":" + std::to_string(img_count)
+                             + ",\"backends\":{\"llm\":\"" + (snap.tpu_active ? "TPU Trillium On-Chip HBM3" : "Haven Native AVX2")
+                             + "\",\"diffusion\":\"127.0.0.1:1235 (haven-diffusion)\"}}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
         else if (path == "/api/actions/execute") {
@@ -3795,22 +3879,26 @@ private:
             bool mlx_active = false;
             bool vision_active = false;
             int tpu_slots = 1;
+            std::string def_persona;
             {
-                std::lock_guard<std::mutex> lock(engine_mutex_);
-                cuda_active = cuda_native_active_;
-                tpu_active = tpu_onchip_active_;
-                mlx_active = is_mlx_active_;
-                vision_active = haven_engine_.has_vision();
-                if (tpu_active) tpu_slots = tpu_gemma4_.get_config().batch_size;
+                std::lock_guard<std::mutex> slk(status_mtx_);
+                cuda_active = status_snap_.cuda_active;
+                tpu_active = status_snap_.tpu_active;
+                mlx_active = status_snap_.mlx_active;
+                vision_active = status_snap_.vision_active;
+                tpu_slots = status_snap_.tpu_slots;
+                def_persona = status_snap_.default_persona;
             }
+            const bool is_busy = inference_busy_.load(std::memory_order_acquire);
             std::string backend_name = cuda_active
                 ? "cuda_native"
                 : (tpu_active
                     ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
                     : (mlx_active ? "apple_mlx" : "cpu_avx2"));
             std::string resp_body = "{\"status\":\"sovereign_online\",\"engine\":\"haven-cpp-v2.0\",\"backend\":\"" + backend_name
-                                  + "\",\"vision\":" + std::string(vision_active ? "true" : "false")
-                                  + ",\"persona\":\"" + escape_json_string(tpu_opts_.default_persona)
+                                  + "\",\"busy\":" + std::string(is_busy ? "true" : "false")
+                                  + ",\"vision\":" + std::string(vision_active ? "true" : "false")
+                                  + ",\"persona\":\"" + escape_json_string(def_persona)
                                   + "\",\"cuda_native\":" + std::string(cuda_active ? "true" : "false")
                                   + ",\"tpu_onchip\":" + std::string(tpu_active ? "true" : "false")
                                   + ",\"tpu_batch_capacity\":" + std::to_string(tpu_slots) + ",\"gateway\":true}";
@@ -3870,10 +3958,8 @@ private:
         else if (path == "/v1/intelligence" || path == "/api/intelligence") {
             std::string resp_body;
             {
-                std::lock_guard<std::mutex> lock(engine_mutex_);
-                resp_body = has_active_plan_
-                    ? HavenModelIntelligence::to_json(active_plan_, module_loader_.get_active_module_ids())
-                    : "{\"loaded\":false,\"message\":\"No model profiled yet.\"}";
+                std::lock_guard<std::mutex> slk(status_mtx_);
+                resp_body = status_snap_.cached_intelligence_json;
             }
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", resp_body, cors_hdr);
         }
@@ -3922,6 +4008,7 @@ private:
                                 }
                             }
                             save_model_dirs();
+                            refresh_status_snapshot();
                         }
                         std::cout << "[HavenServer] Custom model folder added & scanned: " << req_dir << " (" << count << " models found, GGUF + MLX)\n" << std::flush;
                         std::string res = "{\"ok\":true,\"directory\":\"" + escape_json_string(req_dir) + "\",\"model_count\":" + std::to_string(count) + ",\"message\":\"Folder registered and scanned successfully.\"}";
@@ -3939,6 +4026,7 @@ private:
                     if (it != model_search_dirs_.end()) {
                         model_search_dirs_.erase(it);
                         save_model_dirs();
+                        refresh_status_snapshot();
                         removed = true;
                     }
                 }
@@ -4084,6 +4172,7 @@ private:
             cached_tokens_.clear();
             cached_token_sigs_.clear();
             vision_cache_.clear();
+            refresh_status_snapshot();
             std::string json = "{\"ok\":true,\"message\":\"KV Cache and conversation context reset.\"}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
@@ -4293,6 +4382,7 @@ private:
             reset_runtime_defaults();
             save_persona();
             save_runtime_settings();
+            refresh_status_snapshot();
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_settings_json(), cors_hdr);
         }
         else if (path == "/api/personas/activate") {
@@ -4307,6 +4397,7 @@ private:
             if (activate_persona_by_id(target_id)) {
                 save_persona();
                 save_runtime_settings();
+                refresh_status_snapshot();
                 send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
             } else {
                 send_http_response(sock, "404 Not Found", "application/json; charset=utf-8",
@@ -4314,10 +4405,16 @@ private:
             }
         }
         else if (path == "/api/personas" || path.starts_with("/api/personas?")) {
-            std::lock_guard<std::mutex> lock(engine_mutex_);
             if (method == "GET") {
-                send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
-            } else if (method == "POST") {
+                std::string json;
+                {
+                    std::lock_guard<std::mutex> slk(status_mtx_);
+                    json = status_snap_.cached_personas_json;
+                }
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
+            } else {
+            std::lock_guard<std::mutex> lock(engine_mutex_);
+            if (method == "POST") {
                 HavenJson parsed;
                 const bool ok_obj = HavenJson::parse(body, parsed) && parsed.is_object();
                 std::string name = ok_obj ? parsed.get_string("name") : extract_json_string(body, "name");
@@ -4361,6 +4458,7 @@ private:
                         save_persona();
                         save_runtime_settings();
                     }
+                    refresh_status_snapshot();
                     send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
                 }
             } else if (method == "DELETE") {
@@ -4380,20 +4478,32 @@ private:
                         save_runtime_settings();
                     }
                 }
+                refresh_status_snapshot();
                 send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_personas_json(), cors_hdr);
             } else {
                 send_http_response(sock, "405 Method Not Allowed", "application/json; charset=utf-8",
                                    "{\"ok\":false,\"error\":\"Method not allowed\"}", cors_hdr);
             }
+            }
         }
         else if (path == "/api/settings") {
-            std::lock_guard<std::mutex> lock(engine_mutex_);
-            if (method == "POST") {
-                apply_settings_json(body);
-                save_persona();
-                save_runtime_settings();
+            if (method == "GET") {
+                std::string json;
+                {
+                    std::lock_guard<std::mutex> slk(status_mtx_);
+                    json = status_snap_.cached_settings_json;
+                }
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
+            } else {
+                std::lock_guard<std::mutex> lock(engine_mutex_);
+                if (method == "POST") {
+                    apply_settings_json(body);
+                    save_persona();
+                    save_runtime_settings();
+                    refresh_status_snapshot();
+                }
+                send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_settings_json(), cors_hdr);
             }
-            send_http_response(sock, "200 OK", "application/json; charset=utf-8", build_settings_json(), cors_hdr);
         }
         else {
             // Static file delivery with strict canonical root containment
