@@ -48,7 +48,7 @@ Organizations purchasing a Haven-CPP Commercial License receive:
 To request commercial pricing, evaluation terms, or an enterprise licensing agreement, contact:
 
 - **Copyright Holder:** Daniel Elliott
-- **Email:** `ssfdre38@gmail.com` (Subject: `Haven-CPP Commercial License Inquiry`)
+- **Email:** `sales@barrersoftware.com` (Subject: `Haven-CPP Commercial License Inquiry`)
 - **Repository:** https://github.com/ssfdre38/haven-cpp
 
 Please include a brief description of your deployment target (CPU, Cloud TPU slice size, or embedded platform), expected scale, and whether you require enterprise support or custom model integration.
