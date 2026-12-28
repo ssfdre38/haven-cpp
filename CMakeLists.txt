@@ -4,8 +4,23 @@ project(haven_cpp CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(HAVEN_ENABLE_CUDA "Build native NVIDIA CUDA GPU backend (IQ4_XS/Q-block GEMV + cuBLAS Tensor Core prefill)" OFF)
-option(HAVEN_ENABLE_TPU  "Build Cloud TPU PJRT + StableHLO MLIR compiler & scheduler (OFF = ultra-lean desktop/edge build)" ON)
+option(HAVEN_ENABLE_CUDA   "Build native NVIDIA CUDA GPU backend (IQ4_XS/Q-block GEMV + cuBLAS Tensor Core prefill)" OFF)
+option(HAVEN_ENABLE_VULKAN "Build native Cross-Vendor Vulkan Compute GPU backend (AMD Radeon / NVIDIA / Intel, zero link-time SDK)" OFF)
+set(HAVEN_VULKAN_INCLUDE_DIR "" CACHE PATH "Optional path to Khronos Vulkan headers (containing vulkan/vulkan.h)")
+option(HAVEN_ENABLE_TPU    "Build Cloud TPU PJRT + StableHLO MLIR compiler & scheduler (OFF = ultra-lean desktop/edge build)" ON)
+if (HAVEN_ENABLE_VULKAN)
+    if (NOT HAVEN_VULKAN_INCLUDE_DIR)
+        find_path(HAVEN_VULKAN_INCLUDE_DIR "vulkan/vulkan.h"
+            PATHS "$ENV{VULKAN_SDK}/Include" "$ENV{VULKAN_SDK}/include" "/usr/include" "/usr/local/include"
+        )
+    endif()
+    if (NOT HAVEN_VULKAN_INCLUDE_DIR)
+        message(FATAL_ERROR "HAVEN_ENABLE_VULKAN=ON requires vulkan/vulkan.h. Set -DHAVEN_VULKAN_INCLUDE_DIR=<path> or install Vulkan headers.")
+    endif()
+    include_directories(${HAVEN_VULKAN_INCLUDE_DIR})
+    add_compile_definitions(HAVEN_HAS_VULKAN)
+    message(STATUS "Haven Native Vulkan Compute Backend: ENABLED (headers: ${HAVEN_VULKAN_INCLUDE_DIR}, runtime vulkan-1/libvulkan loader)")
+endif()
 if (HAVEN_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
@@ -104,6 +119,12 @@ if (HAVEN_ENABLE_CUDA)
     list(APPEND HAVEN_INFER_SRCS src/haven_cuda.cu)
 else()
     list(APPEND HAVEN_INFER_SRCS src/haven_cuda_stub.cpp)
+endif()
+
+if (HAVEN_ENABLE_VULKAN)
+    list(APPEND HAVEN_INFER_SRCS src/haven_vulkan.cpp)
+else()
+    list(APPEND HAVEN_INFER_SRCS src/haven_vulkan_stub.cpp)
 endif()
 
 if (HAVEN_ENABLE_TPU)
@@ -268,6 +289,10 @@ target_link_libraries(test-tpu-gemma4-onchip PRIVATE haven_core)
 add_executable(test-cuda-gemma4 tests/test_cuda_gemma4.cpp)
 target_link_libraries(test-cuda-gemma4 PRIVATE haven_core)
 
+# Native Cross-Vendor Vulkan Compute GPU Verification & Benchmark (AMD / NVIDIA / Intel)
+add_executable(test-vulkan-gemma4 tests/test_vulkan_gemma4.cpp)
+target_link_libraries(test-vulkan-gemma4 PRIVATE haven_core)
+
 # Model Intelligence Header DNA Router & Dynamic Microkernel Module Suite (links ONLY haven_infer — zero TPU/Cluster/MCP!)
 add_executable(test-model-intelligence tests/test_model_intelligence.cpp)
 target_link_libraries(test-model-intelligence PRIVATE haven_infer)
@@ -297,16 +322,17 @@ haven_add_microkernel_module(haven_arch_gemma4  arch    modules/arch/haven_arch_
 haven_add_microkernel_module(haven_arch_llama   arch    modules/arch/haven_arch_llama.cpp)
 haven_add_microkernel_module(haven_arch_qwen    arch    modules/arch/haven_arch_qwen.cpp)
 haven_add_microkernel_module(haven_arch_phi     arch    modules/arch/haven_arch_phi.cpp)
-haven_add_microkernel_module(haven_backend_avx2 backend modules/backend/haven_backend_avx2.cpp)
-haven_add_microkernel_module(haven_backend_cuda backend modules/backend/haven_backend_cuda.cpp)
-haven_add_microkernel_module(haven_backend_tpu  backend modules/backend/haven_backend_tpu.cpp)
+haven_add_microkernel_module(haven_backend_avx2   backend modules/backend/haven_backend_avx2.cpp)
+haven_add_microkernel_module(haven_backend_cuda   backend modules/backend/haven_backend_cuda.cpp)
+haven_add_microkernel_module(haven_backend_vulkan backend modules/backend/haven_backend_vulkan.cpp)
+haven_add_microkernel_module(haven_backend_tpu    backend modules/backend/haven_backend_tpu.cpp)
 haven_add_microkernel_module(haven_cap_moe      cap     modules/cap/haven_cap_moe.cpp)
 haven_add_microkernel_module(haven_cap_turbo    cap     modules/cap/haven_cap_turbo.cpp)
 haven_add_microkernel_module(haven_cap_vision   cap     modules/cap/haven_cap_vision.cpp)
 
 add_custom_target(haven-modules DEPENDS
     haven_arch_gemma4 haven_arch_llama haven_arch_qwen haven_arch_phi
-    haven_backend_avx2 haven_backend_cuda haven_backend_tpu
+    haven_backend_avx2 haven_backend_cuda haven_backend_vulkan haven_backend_tpu
     haven_cap_moe haven_cap_turbo haven_cap_vision
 )
 

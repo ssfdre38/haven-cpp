@@ -1,0 +1,524 @@
+#version 460
+// Universal Bandwidth-Saturated Quantized GEMV / Multi-Token Tiled Linear Shader
+// Compiled per QTYPE (-DQTYPE=<int>) for zero runtime branching and max RDNA/CUDA/Xe occupancy!
+// Local workgroup: (32, 4, 1) -> 4 output rows per workgroup, 32 lanes cooperate on K.
+// Dispatch: ((N + 3) / 4, (S + 3) / 4, 1) -> up to 4 tokens share each weight load in registers!
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf    { uint  W[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf    { float X[]; };
+layout(set = 0, binding = 2) readonly buffer BiasBuf { float Bias[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf   { float Y[]; };
+
+layout(push_constant) uniform Push {
+    uint N;          // output rows
+    uint K;          // input cols
+    uint S;          // sequence tokens in this dispatch
+    uint row_bytes;  // bytes per row in W
+    uint w_byte_off; // starting byte offset inside W buffer (0 if dedicated)
+    uint has_bias;   // 1 if BiasBuf valid
+    float out_scale; // output scale factor (usually 1.0)
+    uint _pad;
+} pc;
+
+shared float s_red[4][32];
+
+const int kIq4Nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+);
+
+uint load_u8(uint byte_off) {
+    uint word = W[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+int load_i8(uint byte_off) {
+    uint b = load_u8(byte_off);
+    return (b >= 128u) ? (int(b) - 256) : int(b);
+}
+
+uint load_u16(uint byte_off) {
+    uint sh = (byte_off & 3u) << 3u;
+    uint w0 = W[byte_off >> 2u];
+    if ((byte_off & 3u) <= 2u) {
+        return (w0 >> sh) & 0xFFFFu;
+    }
+    uint w1 = W[(byte_off >> 2u) + 1u];
+    return ((w0 >> 24u) & 0xFFu) | ((w1 & 0xFFu) << 8u);
+}
+
+uint load_u32(uint byte_off) {
+    uint rem = byte_off & 3u;
+    uint idx = byte_off >> 2u;
+    uint w0 = W[idx];
+    if (rem == 0u) return w0;
+    uint w1 = W[idx + 1u];
+    return (w0 >> (rem << 3u)) | (w1 << ((4u - rem) << 3u));
+}
+
+float fp16_to_f32(uint h) {
+    return unpackHalf2x16(h & 0xFFFFu).x;
+}
+
+float bf16_to_f32(uint b) {
+    return uintBitsToFloat((b & 0xFFFFu) << 16u);
+}
+
+void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = load_u8(scales_off + j) & 63u;
+        mn = load_u8(scales_off + j + 4u) & 63u;
+    } else {
+        uint qj4 = load_u8(scales_off + j + 4u);
+        uint qjm = load_u8(scales_off + j - 4u);
+        uint qj0 = load_u8(scales_off + j);
+        sc = (qj4 & 0x0Fu) | ((qjm >> 6u) << 4u);
+        mn = (qj4 >> 4u)   | ((qj0 >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x; // 0..31
+    uint wid  = gl_LocalInvocationID.y; // 0..3
+    uint row  = gl_WorkGroupID.x * 4u + wid;
+    uint s0   = gl_WorkGroupID.y * 4u;
+    if (s0 >= pc.S) return; // Workgroup-uniform early exit
+
+    bool row_valid = (row < pc.N);
+    uint safe_row = row_valid ? row : (pc.N - 1u);
+    uint ns = min(4u, pc.S - s0);
+    uint row_off = pc.w_byte_off + safe_row * pc.row_bytes;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    uint xoff0 = (s0 + 0u) * pc.K;
+    uint xoff1 = (s0 + min(1u, ns - 1u)) * pc.K;
+    uint xoff2 = (s0 + min(2u, ns - 1u)) * pc.K;
+    uint xoff3 = (s0 + min(3u, ns - 1u)) * pc.K;
+
+#if QTYPE == 23
+    // IQ4_XS (136 bytes / 256 elems; 4-byte aligned!)
+    uint nb = pc.K >> 8u;
+    uint ib = lane >> 2u; // 0..7
+    uint t  = lane & 3u;  // 0..3 -> 4 bytes = 8 nibbles
+    for (uint b = 0u; b < nb; ++b) {
+        uint bo = row_off + b * 136u;
+        uint hdr0 = W[bo >> 2u]; // d (lo16) + scales_h (hi16)
+        float d = fp16_to_f32(hdr0 & 0xFFFFu);
+        uint sh = hdr0 >> 16u;
+        uint sl_word = W[(bo >> 2u) + 1u]; // scales_l[0..3]
+        uint sl = (sl_word >> ((ib >> 1u) << 3u)) & 0xFFu;
+        int ls = int(((sl >> (4u * (ib & 1u))) & 0x0Fu) | (((sh >> (2u * ib)) & 3u) << 4u));
+        float dl = d * float(ls - 32);
+
+        uint q4 = W[(bo >> 2u) + 2u + lane];
+        float w0 = float(kIq4Nl[(q4 >>  0u) & 0x0Fu]);
+        float w1 = float(kIq4Nl[(q4 >>  8u) & 0x0Fu]);
+        float w2 = float(kIq4Nl[(q4 >> 16u) & 0x0Fu]);
+        float w3 = float(kIq4Nl[(q4 >> 24u) & 0x0Fu]);
+        float h0 = float(kIq4Nl[(q4 >>  4u) & 0x0Fu]);
+        float h1 = float(kIq4Nl[(q4 >> 12u) & 0x0Fu]);
+        float h2 = float(kIq4Nl[(q4 >> 20u) & 0x0Fu]);
+        float h3 = float(kIq4Nl[(q4 >> 28u) & 0x0Fu]);
+
+        uint base_k = (b << 8u) + (ib << 5u) + (t << 2u);
+        {
+            uint k0 = xoff0 + base_k;
+            float sub = fma(w0, X[k0], fma(w1, X[k0+1u], fma(w2, X[k0+2u], w3 * X[k0+3u])));
+            sub = fma(h0, X[k0+16u], fma(h1, X[k0+17u], fma(h2, X[k0+18u], fma(h3, X[k0+19u], sub))));
+            acc0 = fma(dl, sub, acc0);
+        }
+        if (ns > 1u) {
+            uint k1 = xoff1 + base_k;
+            float sub = fma(w0, X[k1], fma(w1, X[k1+1u], fma(w2, X[k1+2u], w3 * X[k1+3u])));
+            sub = fma(h0, X[k1+16u], fma(h1, X[k1+17u], fma(h2, X[k1+18u], fma(h3, X[k1+19u], sub))));
+            acc1 = fma(dl, sub, acc1);
+        }
+        if (ns > 2u) {
+            uint k2 = xoff2 + base_k;
+            float sub = fma(w0, X[k2], fma(w1, X[k2+1u], fma(w2, X[k2+2u], w3 * X[k2+3u])));
+            sub = fma(h0, X[k2+16u], fma(h1, X[k2+17u], fma(h2, X[k2+18u], fma(h3, X[k2+19u], sub))));
+            acc2 = fma(dl, sub, acc2);
+        }
+        if (ns > 3u) {
+            uint k3 = xoff3 + base_k;
+            float sub = fma(w0, X[k3], fma(w1, X[k3+1u], fma(w2, X[k3+2u], w3 * X[k3+3u])));
+            sub = fma(h0, X[k3+16u], fma(h1, X[k3+17u], fma(h2, X[k3+18u], fma(h3, X[k3+19u], sub))));
+            acc3 = fma(dl, sub, acc3);
+        }
+    }
+
+#elif QTYPE == 14
+    // Q6_K (210 bytes / 256 elems)
+    uint nb = pc.K >> 8u;
+    uint grp = lane >> 3u;        // 0..3
+    uint l4  = (lane & 7u) << 2u; // 0..28 step 4
+    uint half16 = l4 >> 4u;       // 0 or 1
+    uint ql_rel = ((grp & 1u) << 5u) + l4;
+    uint qh_shift = grp << 1u;
+    bool high_nib = (grp >= 2u);
+    for (uint b = 0u; b < nb; ++b) {
+        uint bo = row_off + b * 210u;
+        float d = fp16_to_f32(load_u16(bo + 208u));
+        for (uint c = 0u; c < 2u; ++c) {
+            uint ql4 = load_u32(bo + (c << 6u) + ql_rel);
+            uint qh4 = load_u32(bo + 128u + (c << 5u) + l4);
+            float sc = d * float(load_i8(bo + 192u + (c << 3u) + (grp << 1u) + half16));
+
+            uint b0 = (ql4 >>  0u) & 0xFFu; uint h0 = (qh4 >>  0u) & 0xFFu;
+            uint b1 = (ql4 >>  8u) & 0xFFu; uint h1 = (qh4 >>  8u) & 0xFFu;
+            uint b2 = (ql4 >> 16u) & 0xFFu; uint h2 = (qh4 >> 16u) & 0xFFu;
+            uint b3 = (ql4 >> 24u) & 0xFFu; uint h3 = (qh4 >> 24u) & 0xFFu;
+
+            float w0 = float(int((high_nib ? (b0 >> 4u) : (b0 & 0x0Fu)) | (((h0 >> qh_shift) & 3u) << 4u)) - 32);
+            float w1 = float(int((high_nib ? (b1 >> 4u) : (b1 & 0x0Fu)) | (((h1 >> qh_shift) & 3u) << 4u)) - 32);
+            float w2 = float(int((high_nib ? (b2 >> 4u) : (b2 & 0x0Fu)) | (((h2 >> qh_shift) & 3u) << 4u)) - 32);
+            float w3 = float(int((high_nib ? (b3 >> 4u) : (b3 & 0x0Fu)) | (((h3 >> qh_shift) & 3u) << 4u)) - 32);
+
+            uint base_k = (b << 8u) + (c << 7u) + (grp << 5u) + l4;
+            { uint k = xoff0 + base_k; acc0 = fma(sc, fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))), acc0); }
+            if (ns > 1u) { uint k = xoff1 + base_k; acc1 = fma(sc, fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))), acc1); }
+            if (ns > 2u) { uint k = xoff2 + base_k; acc2 = fma(sc, fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))), acc2); }
+            if (ns > 3u) { uint k = xoff3 + base_k; acc3 = fma(sc, fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))), acc3); }
+        }
+    }
+
+#elif QTYPE == 13
+    // Q5_K (176 bytes / 256 elems; 4-byte aligned!)
+    uint nb = pc.K >> 8u;
+    uint j  = lane >> 3u;
+    uint l4 = (lane & 7u) << 2u;
+    uint u1 = 1u << (2u * j);
+    uint u2 = 2u << (2u * j);
+    for (uint b = 0u; b < nb; ++b) {
+        uint bo = row_off + b * 176u;
+        uint hdr0 = W[bo >> 2u];
+        float d    = fp16_to_f32(hdr0 & 0xFFFFu);
+        float dmin = fp16_to_f32(hdr0 >> 16u);
+        uint sc1, m1, sc2, m2;
+        get_scale_min_k4(2u * j,      bo + 4u, sc1, m1);
+        get_scale_min_k4(2u * j + 1u, bo + 4u, sc2, m2);
+        float ds1 = d * float(sc1), dm1 = -dmin * float(m1);
+        float ds2 = d * float(sc2), dm2 = -dmin * float(m2);
+
+        uint qh4 = W[(bo + 16u + l4) >> 2u];
+        uint ql4 = W[(bo + 48u + (j << 5u) + l4) >> 2u];
+
+        float lo0 = float(((ql4 >>  0u) & 0x0Fu) + ((((qh4 >>  0u) & 0xFFu) & u1) != 0u ? 16u : 0u));
+        float lo1 = float(((ql4 >>  8u) & 0x0Fu) + ((((qh4 >>  8u) & 0xFFu) & u1) != 0u ? 16u : 0u));
+        float lo2 = float(((ql4 >> 16u) & 0x0Fu) + ((((qh4 >> 16u) & 0xFFu) & u1) != 0u ? 16u : 0u));
+        float lo3 = float(((ql4 >> 24u) & 0x0Fu) + ((((qh4 >> 24u) & 0xFFu) & u1) != 0u ? 16u : 0u));
+        float hi0 = float(((ql4 >>  4u) & 0x0Fu) + ((((qh4 >>  0u) & 0xFFu) & u2) != 0u ? 16u : 0u));
+        float hi1 = float(((ql4 >> 12u) & 0x0Fu) + ((((qh4 >>  8u) & 0xFFu) & u2) != 0u ? 16u : 0u));
+        float hi2 = float(((ql4 >> 20u) & 0x0Fu) + ((((qh4 >> 16u) & 0xFFu) & u2) != 0u ? 16u : 0u));
+        float hi3 = float(((ql4 >> 28u) & 0x0Fu) + ((((qh4 >> 24u) & 0xFFu) & u2) != 0u ? 16u : 0u));
+
+        uint base_k = (b << 8u) + (j << 6u) + l4;
+        {
+            uint k = xoff0 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc0 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc0);
+            acc0 = fma(dm1, (x0 + x1) + (x2 + x3), acc0);
+            acc0 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc0);
+            acc0 = fma(dm2, (y0 + y1) + (y2 + y3), acc0);
+        }
+        if (ns > 1u) {
+            uint k = xoff1 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc1 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc1);
+            acc1 = fma(dm1, (x0 + x1) + (x2 + x3), acc1);
+            acc1 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc1);
+            acc1 = fma(dm2, (y0 + y1) + (y2 + y3), acc1);
+        }
+        if (ns > 2u) {
+            uint k = xoff2 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc2 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc2);
+            acc2 = fma(dm1, (x0 + x1) + (x2 + x3), acc2);
+            acc2 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc2);
+            acc2 = fma(dm2, (y0 + y1) + (y2 + y3), acc2);
+        }
+        if (ns > 3u) {
+            uint k = xoff3 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc3 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc3);
+            acc3 = fma(dm1, (x0 + x1) + (x2 + x3), acc3);
+            acc3 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc3);
+            acc3 = fma(dm2, (y0 + y1) + (y2 + y3), acc3);
+        }
+    }
+
+#elif QTYPE == 12
+    // Q4_K (144 bytes / 256 elems; 4-byte aligned!)
+    uint nb = pc.K >> 8u;
+    uint j  = lane >> 3u;
+    uint l4 = (lane & 7u) << 2u;
+    for (uint b = 0u; b < nb; ++b) {
+        uint bo = row_off + b * 144u;
+        uint hdr0 = W[bo >> 2u];
+        float d    = fp16_to_f32(hdr0 & 0xFFFFu);
+        float dmin = fp16_to_f32(hdr0 >> 16u);
+        uint sc1, m1, sc2, m2;
+        get_scale_min_k4(2u * j,      bo + 4u, sc1, m1);
+        get_scale_min_k4(2u * j + 1u, bo + 4u, sc2, m2);
+        float ds1 = d * float(sc1), dm1 = -dmin * float(m1);
+        float ds2 = d * float(sc2), dm2 = -dmin * float(m2);
+        uint ql4 = W[(bo + 16u + (j << 5u) + l4) >> 2u];
+
+        float lo0 = float((ql4 >>  0u) & 0x0Fu), lo1 = float((ql4 >>  8u) & 0x0Fu);
+        float lo2 = float((ql4 >> 16u) & 0x0Fu), lo3 = float((ql4 >> 24u) & 0x0Fu);
+        float hi0 = float((ql4 >>  4u) & 0x0Fu), hi1 = float((ql4 >> 12u) & 0x0Fu);
+        float hi2 = float((ql4 >> 20u) & 0x0Fu), hi3 = float((ql4 >> 28u) & 0x0Fu);
+
+        uint base_k = (b << 8u) + (j << 6u) + l4;
+        {
+            uint k = xoff0 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc0 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc0);
+            acc0 = fma(dm1, (x0 + x1) + (x2 + x3), acc0);
+            acc0 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc0);
+            acc0 = fma(dm2, (y0 + y1) + (y2 + y3), acc0);
+        }
+        if (ns > 1u) {
+            uint k = xoff1 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc1 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc1);
+            acc1 = fma(dm1, (x0 + x1) + (x2 + x3), acc1);
+            acc1 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc1);
+            acc1 = fma(dm2, (y0 + y1) + (y2 + y3), acc1);
+        }
+        if (ns > 2u) {
+            uint k = xoff2 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc2 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc2);
+            acc2 = fma(dm1, (x0 + x1) + (x2 + x3), acc2);
+            acc2 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc2);
+            acc2 = fma(dm2, (y0 + y1) + (y2 + y3), acc2);
+        }
+        if (ns > 3u) {
+            uint k = xoff3 + base_k;
+            float x0 = X[k], x1 = X[k+1u], x2 = X[k+2u], x3 = X[k+3u];
+            float y0 = X[k+32u], y1 = X[k+33u], y2 = X[k+34u], y3 = X[k+35u];
+            acc3 = fma(ds1, fma(lo0, x0, fma(lo1, x1, fma(lo2, x2, lo3 * x3))), acc3);
+            acc3 = fma(dm1, (x0 + x1) + (x2 + x3), acc3);
+            acc3 = fma(ds2, fma(hi0, y0, fma(hi1, y1, fma(hi2, y2, hi3 * y3))), acc3);
+            acc3 = fma(dm2, (y0 + y1) + (y2 + y3), acc3);
+        }
+    }
+
+#elif QTYPE == 20
+    // IQ4_NL (18 bytes / 32 elems)
+    uint nb = pc.K >> 5u;
+    uint b_off = lane >> 2u;
+    uint t = lane & 3u;
+    for (uint b = b_off; b < nb; b += 8u) {
+        uint bo = row_off + b * 18u;
+        float d = fp16_to_f32(load_u16(bo));
+        uint q4 = load_u32(bo + 2u + (t << 2u));
+        float w0 = float(kIq4Nl[(q4 >>  0u) & 0x0Fu]);
+        float w1 = float(kIq4Nl[(q4 >>  8u) & 0x0Fu]);
+        float w2 = float(kIq4Nl[(q4 >> 16u) & 0x0Fu]);
+        float w3 = float(kIq4Nl[(q4 >> 24u) & 0x0Fu]);
+        float h0 = float(kIq4Nl[(q4 >>  4u) & 0x0Fu]);
+        float h1 = float(kIq4Nl[(q4 >> 12u) & 0x0Fu]);
+        float h2 = float(kIq4Nl[(q4 >> 20u) & 0x0Fu]);
+        float h3 = float(kIq4Nl[(q4 >> 28u) & 0x0Fu]);
+        uint base_k = (b << 5u) + (t << 2u);
+        {
+            uint k = xoff0 + base_k;
+            float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u])));
+            sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub))));
+            acc0 = fma(d, sub, acc0);
+        }
+        if (ns > 1u) { uint k = xoff1 + base_k; float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))); sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub)))); acc1 = fma(d, sub, acc1); }
+        if (ns > 2u) { uint k = xoff2 + base_k; float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))); sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub)))); acc2 = fma(d, sub, acc2); }
+        if (ns > 3u) { uint k = xoff3 + base_k; float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))); sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub)))); acc3 = fma(d, sub, acc3); }
+    }
+
+#elif QTYPE == 8
+    // Q8_0 (34 bytes / 32 elems)
+    uint nb = pc.K >> 5u;
+    uint b_off = lane >> 2u;
+    uint t = lane & 3u;
+    uint j0 = t << 2u;
+    for (uint b = b_off; b < nb; b += 8u) {
+        uint bo = row_off + b * 34u;
+        float d = fp16_to_f32(load_u16(bo));
+        float w0 = float(load_i8(bo + 2u + j0)),      w1 = float(load_i8(bo + 3u + j0));
+        float w2 = float(load_i8(bo + 4u + j0)),      w3 = float(load_i8(bo + 5u + j0));
+        float h0 = float(load_i8(bo + 18u + j0)),     h1 = float(load_i8(bo + 19u + j0));
+        float h2 = float(load_i8(bo + 20u + j0)),     h3 = float(load_i8(bo + 21u + j0));
+        uint base_k = (b << 5u) + j0;
+        { uint k = xoff0 + base_k; float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))); sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub)))); acc0 = fma(d, sub, acc0); }
+        if (ns > 1u) { uint k = xoff1 + base_k; float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))); sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub)))); acc1 = fma(d, sub, acc1); }
+        if (ns > 2u) { uint k = xoff2 + base_k; float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))); sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub)))); acc2 = fma(d, sub, acc2); }
+        if (ns > 3u) { uint k = xoff3 + base_k; float sub = fma(w0, X[k], fma(w1, X[k+1u], fma(w2, X[k+2u], w3 * X[k+3u]))); sub = fma(h0, X[k+16u], fma(h1, X[k+17u], fma(h2, X[k+18u], fma(h3, X[k+19u], sub)))); acc3 = fma(d, sub, acc3); }
+    }
+
+#elif QTYPE == 7
+    // Q5_1 (24 bytes / 32 elems; 4-byte aligned!)
+    uint nb = pc.K >> 5u;
+    uint b_off = lane >> 2u;
+    uint t = lane & 3u;
+    uint j0 = t << 2u;
+    for (uint b = b_off; b < nb; b += 8u) {
+        uint bo = row_off + b * 24u;
+        uint hdr = W[bo >> 2u];
+        float d = fp16_to_f32(hdr & 0xFFFFu);
+        float m = fp16_to_f32(hdr >> 16u);
+        uint qh = W[(bo >> 2u) + 1u];
+        uint q4 = W[(bo >> 2u) + 2u + t];
+        float w0 = float(((q4 >>  0u) & 0x0Fu) | (((qh >> (j0 + 0u)) & 1u) << 4u));
+        float w1 = float(((q4 >>  8u) & 0x0Fu) | (((qh >> (j0 + 1u)) & 1u) << 4u));
+        float w2 = float(((q4 >> 16u) & 0x0Fu) | (((qh >> (j0 + 2u)) & 1u) << 4u));
+        float w3 = float(((q4 >> 24u) & 0x0Fu) | (((qh >> (j0 + 3u)) & 1u) << 4u));
+        float h0 = float(((q4 >>  4u) & 0x0Fu) | (((qh >> (j0 + 16u)) & 1u) << 4u));
+        float h1 = float(((q4 >> 12u) & 0x0Fu) | (((qh >> (j0 + 17u)) & 1u) << 4u));
+        float h2 = float(((q4 >> 20u) & 0x0Fu) | (((qh >> (j0 + 18u)) & 1u) << 4u));
+        float h3 = float(((q4 >> 28u) & 0x0Fu) | (((qh >> (j0 + 19u)) & 1u) << 4u));
+        uint base_k = (b << 5u) + j0;
+        {
+            uint k = xoff0 + base_k;
+            float x0=X[k],x1=X[k+1u],x2=X[k+2u],x3=X[k+3u], y0=X[k+16u],y1=X[k+17u],y2=X[k+18u],y3=X[k+19u];
+            acc0 = fma(d, fma(w0,x0,fma(w1,x1,fma(w2,x2,fma(w3,x3,fma(h0,y0,fma(h1,y1,fma(h2,y2,h3*y3))))))), acc0);
+            acc0 = fma(m, ((x0+x1)+(x2+x3))+((y0+y1)+(y2+y3)), acc0);
+        }
+        if (ns > 1u) { uint k = xoff1 + base_k; float x0=X[k],x1=X[k+1u],x2=X[k+2u],x3=X[k+3u], y0=X[k+16u],y1=X[k+17u],y2=X[k+18u],y3=X[k+19u]; acc1 = fma(d, fma(w0,x0,fma(w1,x1,fma(w2,x2,fma(w3,x3,fma(h0,y0,fma(h1,y1,fma(h2,y2,h3*y3))))))), acc1); acc1 = fma(m, ((x0+x1)+(x2+x3))+((y0+y1)+(y2+y3)), acc1); }
+        if (ns > 2u) { uint k = xoff2 + base_k; float x0=X[k],x1=X[k+1u],x2=X[k+2u],x3=X[k+3u], y0=X[k+16u],y1=X[k+17u],y2=X[k+18u],y3=X[k+19u]; acc2 = fma(d, fma(w0,x0,fma(w1,x1,fma(w2,x2,fma(w3,x3,fma(h0,y0,fma(h1,y1,fma(h2,y2,h3*y3))))))), acc2); acc2 = fma(m, ((x0+x1)+(x2+x3))+((y0+y1)+(y2+y3)), acc2); }
+        if (ns > 3u) { uint k = xoff3 + base_k; float x0=X[k],x1=X[k+1u],x2=X[k+2u],x3=X[k+3u], y0=X[k+16u],y1=X[k+17u],y2=X[k+18u],y3=X[k+19u]; acc3 = fma(d, fma(w0,x0,fma(w1,x1,fma(w2,x2,fma(w3,x3,fma(h0,y0,fma(h1,y1,fma(h2,y2,h3*y3))))))), acc3); acc3 = fma(m, ((x0+x1)+(x2+x3))+((y0+y1)+(y2+y3)), acc3); }
+    }
+
+#elif QTYPE == 6
+    // Q5_0 (22 bytes / 32 elems)
+    uint nb = pc.K >> 5u;
+    uint b_off = lane >> 2u;
+    uint t = lane & 3u;
+    uint j0 = t << 2u;
+    for (uint b = b_off; b < nb; b += 8u) {
+        uint bo = row_off + b * 22u;
+        float d = fp16_to_f32(load_u16(bo));
+        uint qh = load_u32(bo + 2u);
+        uint q4 = load_u32(bo + 6u + j0);
+        float w0 = float(int(((q4 >>  0u) & 0x0Fu) | (((qh >> (j0 + 0u)) & 1u) << 4u)) - 16);
+        float w1 = float(int(((q4 >>  8u) & 0x0Fu) | (((qh >> (j0 + 1u)) & 1u) << 4u)) - 16);
+        float w2 = float(int(((q4 >> 16u) & 0x0Fu) | (((qh >> (j0 + 2u)) & 1u) << 4u)) - 16);
+        float w3 = float(int(((q4 >> 24u) & 0x0Fu) | (((qh >> (j0 + 3u)) & 1u) << 4u)) - 16);
+        float h0 = float(int(((q4 >>  4u) & 0x0Fu) | (((qh >> (j0 + 16u)) & 1u) << 4u)) - 16);
+        float h1 = float(int(((q4 >> 12u) & 0x0Fu) | (((qh >> (j0 + 17u)) & 1u) << 4u)) - 16);
+        float h2 = float(int(((q4 >> 20u) & 0x0Fu) | (((qh >> (j0 + 18u)) & 1u) << 4u)) - 16);
+        float h3 = float(int(((q4 >> 28u) & 0x0Fu) | (((qh >> (j0 + 19u)) & 1u) << 4u)) - 16);
+        uint base_k = (b << 5u) + j0;
+        { uint k = xoff0 + base_k; acc0 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc0); }
+        if (ns > 1u) { uint k = xoff1 + base_k; acc1 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc1); }
+        if (ns > 2u) { uint k = xoff2 + base_k; acc2 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc2); }
+        if (ns > 3u) { uint k = xoff3 + base_k; acc3 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc3); }
+    }
+
+#elif QTYPE == 2
+    // Q4_0 (18 bytes / 32 elems)
+    uint nb = pc.K >> 5u;
+    uint b_off = lane >> 2u;
+    uint t = lane & 3u;
+    uint j0 = t << 2u;
+    for (uint b = b_off; b < nb; b += 8u) {
+        uint bo = row_off + b * 18u;
+        float d = fp16_to_f32(load_u16(bo));
+        uint q4 = load_u32(bo + 2u + j0);
+        float w0 = float(int((q4 >>  0u) & 0x0Fu) - 8), w1 = float(int((q4 >>  8u) & 0x0Fu) - 8);
+        float w2 = float(int((q4 >> 16u) & 0x0Fu) - 8), w3 = float(int((q4 >> 24u) & 0x0Fu) - 8);
+        float h0 = float(int((q4 >>  4u) & 0x0Fu) - 8), h1 = float(int((q4 >> 12u) & 0x0Fu) - 8);
+        float h2 = float(int((q4 >> 20u) & 0x0Fu) - 8), h3 = float(int((q4 >> 28u) & 0x0Fu) - 8);
+        uint base_k = (b << 5u) + j0;
+        { uint k = xoff0 + base_k; acc0 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc0); }
+        if (ns > 1u) { uint k = xoff1 + base_k; acc1 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc1); }
+        if (ns > 2u) { uint k = xoff2 + base_k; acc2 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc2); }
+        if (ns > 3u) { uint k = xoff3 + base_k; acc3 = fma(d, fma(w0,X[k],fma(w1,X[k+1u],fma(w2,X[k+2u],fma(w3,X[k+3u],fma(h0,X[k+16u],fma(h1,X[k+17u],fma(h2,X[k+18u],h3*X[k+19u]))))))), acc3); }
+    }
+
+#elif QTYPE == 30
+    // BF16 (2 bytes / elem; 2 elems per uint32)
+    uint n2 = pc.K >> 1u;
+    uint w_base = row_off >> 2u;
+    for (uint i = lane; i < n2; i += 32u) {
+        uint p = W[w_base + i];
+        float w0 = bf16_to_f32(p & 0xFFFFu);
+        float w1 = bf16_to_f32(p >> 16u);
+        uint base_k = i << 1u;
+        { uint k = xoff0 + base_k; acc0 = fma(w0, X[k], fma(w1, X[k+1u], acc0)); }
+        if (ns > 1u) { uint k = xoff1 + base_k; acc1 = fma(w0, X[k], fma(w1, X[k+1u], acc1)); }
+        if (ns > 2u) { uint k = xoff2 + base_k; acc2 = fma(w0, X[k], fma(w1, X[k+1u], acc2)); }
+        if (ns > 3u) { uint k = xoff3 + base_k; acc3 = fma(w0, X[k], fma(w1, X[k+1u], acc3)); }
+    }
+
+#elif QTYPE == 1
+    // F16 (2 bytes / elem)
+    uint n2 = pc.K >> 1u;
+    uint w_base = row_off >> 2u;
+    for (uint i = lane; i < n2; i += 32u) {
+        vec2 wv = unpackHalf2x16(W[w_base + i]);
+        uint base_k = i << 1u;
+        { uint k = xoff0 + base_k; acc0 = fma(wv.x, X[k], fma(wv.y, X[k+1u], acc0)); }
+        if (ns > 1u) { uint k = xoff1 + base_k; acc1 = fma(wv.x, X[k], fma(wv.y, X[k+1u], acc1)); }
+        if (ns > 2u) { uint k = xoff2 + base_k; acc2 = fma(wv.x, X[k], fma(wv.y, X[k+1u], acc2)); }
+        if (ns > 3u) { uint k = xoff3 + base_k; acc3 = fma(wv.x, X[k], fma(wv.y, X[k+1u], acc3)); }
+    }
+
+#else
+    // F32 (4 bytes / elem)
+    uint w_base = row_off >> 2u;
+    for (uint i = lane; i < pc.K; i += 32u) {
+        float wv = uintBitsToFloat(W[w_base + i]);
+        acc0 = fma(wv, X[xoff0 + i], acc0);
+        if (ns > 1u) acc1 = fma(wv, X[xoff1 + i], acc1);
+        if (ns > 2u) acc2 = fma(wv, X[xoff2 + i], acc2);
+        if (ns > 3u) acc3 = fma(wv, X[xoff3 + i], acc3);
+    }
+#endif
+
+    // Shared-memory tree reduction across 32 lanes (portable across Wave32 & Wave64!)
+    float bias = (pc.has_bias != 0u && row_valid) ? Bias[row] : 0.0;
+
+    s_red[wid][lane] = acc0;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) s_red[wid][lane] += s_red[wid][lane + stride];
+        barrier();
+    }
+    if (lane == 0u && row_valid) Y[(s0 + 0u) * pc.N + row] = (s_red[wid][0] + bias) * pc.out_scale;
+
+    if (ns > 1u) {
+        s_red[wid][lane] = acc1;
+        barrier();
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) s_red[wid][lane] += s_red[wid][lane + stride];
+            barrier();
+        }
+        if (lane == 0u && row_valid) Y[(s0 + 1u) * pc.N + row] = (s_red[wid][0] + bias) * pc.out_scale;
+    }
+    if (ns > 2u) {
+        s_red[wid][lane] = acc2;
+        barrier();
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) s_red[wid][lane] += s_red[wid][lane + stride];
+            barrier();
+        }
+        if (lane == 0u && row_valid) Y[(s0 + 2u) * pc.N + row] = (s_red[wid][0] + bias) * pc.out_scale;
+    }
+    if (ns > 3u) {
+        s_red[wid][lane] = acc3;
+        barrier();
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) s_red[wid][lane] += s_red[wid][lane + stride];
+            barrier();
+        }
+        if (lane == 0u && row_valid) Y[(s0 + 3u) * pc.N + row] = (s_red[wid][0] + bias) * pc.out_scale;
+    }
+}

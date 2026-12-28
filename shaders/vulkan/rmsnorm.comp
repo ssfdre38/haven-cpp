@@ -1,0 +1,74 @@
+#version 460
+// High-Precision Neumaier-Compensated FP32 RMSNorm (matches haven_cuda.cu k_rms_norm_rows!)
+// Dispatch: (num_rows, 1, 1) with 256 threads/row.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer XBuf   { float X[]; };
+layout(set = 0, binding = 1) readonly  buffer WBuf   { float W[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float Out[]; };
+
+layout(push_constant) uniform Push {
+    uint D;
+    uint has_weight;
+    uint x_offset;
+    uint out_offset;
+    float eps;
+    float extra_scale;
+} pc;
+
+shared float s_sum[256];
+shared float s_comp[256];
+shared float s_sc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint xbase = pc.x_offset + row * pc.D;
+    uint obase = pc.out_offset + row * pc.D;
+
+    float sum = 0.0;
+    float comp = 0.0;
+    for (uint i = tid; i < pc.D; i += 256u) {
+        float v = X[xbase + i];
+        float sq = v * v;
+        float t = sum + sq;
+        if (sum >= sq) comp += (sum - t) + sq;
+        else           comp += (sq - t) + sum;
+        sum = t;
+    }
+    s_sum[tid] = sum;
+    s_comp[tid] = comp;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float a = s_sum[tid];
+            float b = s_sum[tid + stride];
+            float t = a + b;
+            float c = s_comp[tid] + s_comp[tid + stride];
+            if (a >= b) c += (a - t) + b;
+            else        c += (b - t) + a;
+            s_sum[tid] = t;
+            s_comp[tid] = c;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float total = s_sum[0] + s_comp[0];
+        s_sc = inversesqrt(total / float(pc.D) + pc.eps) * pc.extra_scale;
+    }
+    barrier();
+
+    float sc = s_sc;
+    if (pc.has_weight != 0u) {
+        for (uint i = tid; i < pc.D; i += 256u) {
+            Out[obase + i] = (X[xbase + i] * sc) * W[i];
+        }
+    } else {
+        for (uint i = tid; i < pc.D; i += 256u) {
+            Out[obase + i] = X[xbase + i] * sc;
+        }
+    }
+}

@@ -1,0 +1,91 @@
+#version 460
+// Exact Per-Head RoPE (NeoX split-half & Interleaved, partial rope_dim, optional freq_factors) + FP32 KV Cache Write
+// Dispatch: (max(H, Hkv), S, 1) with 256 threads (covers HD up to 512 -> half_hd up to 256!).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer QBuf            { float Q[]; };
+layout(set = 0, binding = 1) buffer KBuf            { float K[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf   { float V[]; };
+layout(set = 0, binding = 3) writeonly buffer KCache{ float KC[]; };
+layout(set = 0, binding = 4) writeonly buffer VCache{ float VC[]; };
+layout(set = 0, binding = 5) readonly buffer FreqBuf{ float FreqF[]; };
+layout(set = 0, binding = 6) readonly buffer StepBuf{ uint  StepArgs[]; }; // [0]=tok, [1]=pos
+
+layout(push_constant) uniform Push {
+    uint S;
+    uint use_dev_pos;
+    int  start_pos_val;
+    int  max_seq_len;
+    uint H;
+    uint Hkv;
+    uint HD;
+    uint rope_dim;
+    uint neox_style;
+    float freq_base;
+    float freq_scale;
+    uint freq_factors_len;
+    uint has_kv;
+    uint k_eq_v;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint i = gl_LocalInvocationID.x;
+    uint half_hd = pc.HD >> 1u;
+    if (s >= pc.S || i >= half_hd) return;
+
+    int start_pos = (pc.use_dev_pos != 0u) ? int(StepArgs[1]) : pc.start_pos_val;
+    int pos = start_pos + int(s);
+    uint eff_rope_dim = (pc.rope_dim > 0u && pc.rope_dim <= pc.HD) ? pc.rope_dim : pc.HD;
+    uint num_pairs = eff_rope_dim >> 1u;
+    bool do_rot = (i < num_pairs);
+
+    float sv = 0.0, cv = 1.0;
+    if (do_rot) {
+        float inv_rd = -2.0 / float(eff_rope_dim);
+        float theta = float(pos) * pc.freq_scale * exp(float(i) * inv_rd * log(pc.freq_base));
+        if (pc.freq_factors_len > 0u && i < pc.freq_factors_len && FreqF[i] > 0.0) {
+            theta /= FreqF[i];
+        }
+        sv = sin(theta);
+        cv = cos(theta);
+    }
+
+    uint idx0 = (pc.neox_style != 0u) ? i : (2u * i);
+    uint idx1 = (pc.neox_style != 0u) ? (i + num_pairs) : (2u * i + 1u);
+
+    if (do_rot && h < pc.H) {
+        uint qoff = (s * pc.H + h) * pc.HD;
+        float v0 = Q[qoff + idx0];
+        float v1 = Q[qoff + idx1];
+        Q[qoff + idx0] = fma(v0, cv, -v1 * sv);
+        Q[qoff + idx1] = fma(v0, sv,  v1 * cv);
+    }
+
+    if (pc.has_kv != 0u && h < pc.Hkv && pos >= 0 && pos < pc.max_seq_len) {
+        uint kv_dim = pc.Hkv * pc.HD;
+        uint koff = (s * pc.Hkv + h) * pc.HD;
+        uint coff = uint(pos) * kv_dim + h * pc.HD;
+        if (do_rot) {
+            float k0 = K[koff + idx0];
+            float k1 = K[koff + idx1];
+            KC[coff + idx0] = fma(k0, cv, -k1 * sv);
+            KC[coff + idx1] = fma(k0, sv,  k1 * cv);
+            VC[coff + idx0] = (pc.k_eq_v != 0u) ? K[koff + idx0] : V[koff + idx0];
+            VC[coff + idx1] = (pc.k_eq_v != 0u) ? K[koff + idx1] : V[koff + idx1];
+        } else {
+            uint t0 = eff_rope_dim + 2u * (i - num_pairs);
+            uint t1 = t0 + 1u;
+            if (t0 < pc.HD) {
+                KC[coff + t0] = K[koff + t0];
+                VC[coff + t0] = (pc.k_eq_v != 0u) ? K[koff + t0] : V[koff + t0];
+            }
+            if (t1 < pc.HD) {
+                KC[coff + t1] = K[koff + t1];
+                VC[coff + t1] = (pc.k_eq_v != 0u) ? K[koff + t1] : V[koff + t1];
+            }
+        }
+    }
+}

@@ -88,6 +88,7 @@ class HavenSessionFactory {
 public:
     static std::unique_ptr<IHavenSession> create_cpu_session();
     static std::unique_ptr<IHavenSession> create_cuda_session();
+    static std::unique_ptr<IHavenSession> create_vulkan_session();
 
     // Instantiates and initializes the optimal session chosen by `plan`, with
     // automatic safe fallback to native AVX2 CPU if an accelerator fails init.

@@ -1,0 +1,66 @@
+#version 460
+// Unified Elementwise Utility Kernel (Zero-Overhead Push-Constant Dispatch)
+// op=0: A[i] += B[i] (add_residual)
+// op=1: A[i] *= p0   (scale_inplace)
+// op=2: A[i] = gelu_tanh(A[i]) * B[i] (geglu)
+// op=3: A[i] = silu(A[i]) * B[i]      (swiglu)
+// op=4: A[i] = p0 * tanh(A[i] / p0)   (softcap_inplace)
+// op=5: A[i] = (A[i] + B[i]) * 0.7071067811865476 (pleias_combine)
+// op=6: A[s*256+d] = gelu_tanh(A[s*256+d]) * B[(s*L+layer)*256+d] (pleias_gate_mul)
+// op=7: A[i] = B[i]  (copy_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ABuf          { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BBuf { float B[]; };
+
+layout(push_constant) uniform Push {
+    uint  op;
+    uint  N;
+    uint  L;
+    uint  layer;
+    float p0;
+    uint  a_off;
+    uint  b_off;
+} pc;
+
+float gelu_tanh(float g) {
+    float gc = clamp(g, -12.0, 12.0);
+    float z = 0.7978845608028654 * fma(0.044715 * gc * gc, gc, gc);
+    if (z < -40.0) return 0.0;
+    if (z >  40.0) return g;
+    return g / (1.0 + exp(-2.0 * z));
+}
+
+float silu(float g) {
+    if (g < -80.0) return 0.0;
+    if (g >  80.0) return g;
+    return g / (1.0 + exp(-g));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.N) return;
+
+    if (pc.op == 0u) {
+        A[pc.a_off + i] += B[pc.b_off + i];
+    } else if (pc.op == 1u) {
+        A[pc.a_off + i] *= pc.p0;
+    } else if (pc.op == 2u) {
+        A[pc.a_off + i] = gelu_tanh(A[pc.a_off + i]) * B[pc.b_off + i];
+    } else if (pc.op == 3u) {
+        A[pc.a_off + i] = silu(A[pc.a_off + i]) * B[pc.b_off + i];
+    } else if (pc.op == 4u) {
+        float x = A[pc.a_off + i];
+        A[pc.a_off + i] = pc.p0 * tanh(x / pc.p0);
+    } else if (pc.op == 5u) {
+        A[pc.a_off + i] = (A[pc.a_off + i] + B[pc.b_off + i]) * 0.7071067811865476;
+    } else if (pc.op == 6u) {
+        uint s = i >> 8u;
+        uint d = i & 255u;
+        float g = gelu_tanh(A[pc.a_off + i]);
+        A[pc.a_off + i] = g * B[pc.b_off + (s * pc.L + pc.layer) * 256u + d];
+    } else if (pc.op == 7u) {
+        A[pc.a_off + i] = B[pc.b_off + i];
+    }
+}
