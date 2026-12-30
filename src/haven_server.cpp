@@ -3839,7 +3839,11 @@ private:
                              + ",\"tpu_platform\":\"" + escape_json_string(snap.tpu_platform)
                              + "\",\"vault_format\":\"64-bit Haven Memory Bank (.hmb)\",\"cpu_arch\":\"AVX2+FMA3\",\"memory_count\":"
                              + std::to_string(snap.memory_count) + ",\"gallery_images\":" + std::to_string(img_count)
-                             + ",\"backends\":{\"llm\":\"" + (snap.tpu_active ? "TPU Trillium On-Chip HBM3" : "Haven Native AVX2")
+                             + ",\"backends\":{\"llm\":\""
+                             + std::string(snap.tpu_active ? "TPU Trillium On-Chip HBM3"
+                                 : (snap.cuda_active ? "Haven Native CUDA"
+                                 : (snap.vulkan_active ? "Haven Native Vulkan"
+                                 : (snap.mlx_active ? "Haven Native Apple MLX" : "Haven Native AVX2"))))
                              + "\",\"diffusion\":\"127.0.0.1:1235 (haven-diffusion)\"}}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
