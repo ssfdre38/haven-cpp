@@ -54,6 +54,21 @@ if (-not $SkipWin) {
         if (Test-Path $p) { Copy-Item $p $StageWin -Force }
     }
 
+    # Stage modular Intelligence architecture/backend/capability DLLs (modules/{arch,backend,cap}/*.dll)
+    $modulesSrc = Join-Path $BuildDir "modules"
+    if (Test-Path $modulesSrc) {
+        foreach ($sub in @("arch", "backend", "cap")) {
+            $subSrc = Join-Path $modulesSrc $sub
+            if (Test-Path $subSrc) {
+                $subDst = Join-Path $StageWin "modules\$sub"
+                New-Item -ItemType Directory -Force -Path $subDst | Out-Null
+                Get-ChildItem -Path $subSrc -Filter "*.dll" -File | ForEach-Object {
+                    Copy-Item $_.FullName $subDst -Force
+                }
+            }
+        }
+    }
+
     # Stage cold on-demand sovereign plugin DLLs
     $pluginsSrc = Join-Path $BuildDir "plugins"
     if (Test-Path $pluginsSrc) {
