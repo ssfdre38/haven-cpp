@@ -1,5 +1,6 @@
 #include "haven/haven_session.h"
 #include "haven/haven_cuda.h"
+#include "haven/haven_vulkan.h"
 #include <chrono>
 #include <iomanip>
 #include <limits>
@@ -268,6 +269,94 @@ private:
     std::string last_error_;
 };
 
+class VulkanNativeSession final : public IHavenSession {
+public:
+    BackendKind backend_kind() const override { return BackendKind::VULKAN_NATIVE; }
+    std::string backend_name() const override { return "Native Cross-Vendor Vulkan Compute"; }
+    bool is_initialized() const override { return vulkan_.is_initialized(); }
+
+    bool initialize(HavenEngine& host, const SessionConfig& cfg) override {
+        VulkanEngineConfig vcfg;
+        vcfg.device_id = cfg.device_id;
+        vcfg.max_seq_len = cfg.max_seq_len;
+        vcfg.max_prefill_chunk = std::min(cfg.max_prefill_chunk, 128);
+        vcfg.host_resident_pleias = cfg.host_resident_pleias;
+        vcfg.verbose = cfg.verbose;
+
+        if (!vulkan_.initialize(host, vcfg)) {
+            last_error_ = vulkan_.get_last_error();
+            return false;
+        }
+        const auto& vm = vulkan_.get_metrics();
+        metrics_ = {};
+        metrics_.backend = BackendKind::VULKAN_NATIVE;
+        std::ostringstream ss;
+        ss << vm.device_name << " (Vulkan " << vm.api_version_major << "." << vm.api_version_minor << ", "
+           << std::fixed << std::setprecision(2)
+           << (static_cast<double>(vm.weight_vram_bytes) / (1024.0 * 1024.0 * 1024.0))
+           << " GiB VRAM, " << std::setprecision(0) << vm.upload_ms << " ms upload)";
+        metrics_.device_summary = ss.str();
+        metrics_.weight_bytes = vm.weight_vram_bytes;
+        metrics_.kv_bytes = vm.kv_vram_bytes;
+        metrics_.init_ms = vm.upload_ms;
+        last_error_.clear();
+        return true;
+    }
+
+    bool prefill(const uint32_t* tokens, size_t count, int start_pos,
+                 float* out_last_logits, uint32_t* out_next_token) override {
+        if (!vulkan_.is_initialized()) { last_error_ = "VulkanNativeSession not initialized"; return false; }
+        if (count == 0) return true;
+        if (!tokens) { last_error_ = "VulkanNativeSession::prefill received null tokens"; return false; }
+        std::vector<uint32_t> vec(tokens, tokens + count);
+        bool ok = vulkan_.forward_prefill(vec, start_pos, out_last_logits, out_next_token);
+        if (!ok) last_error_ = vulkan_.get_last_error();
+        metrics_.last_prefill_ms = vulkan_.get_metrics().last_prefill_ms;
+        return ok;
+    }
+
+    bool prefill_multimodal(const uint32_t* tokens, size_t count, int start_pos,
+                            const std::vector<MultimodalEmbeddingSlice>& mm_slices,
+                            float* out_last_logits, uint32_t* out_next_token) override {
+        if (!vulkan_.is_initialized()) { last_error_ = "VulkanNativeSession not initialized"; return false; }
+        if (count == 0) return true;
+        if (!tokens) { last_error_ = "VulkanNativeSession::prefill_multimodal received null tokens"; return false; }
+        std::vector<uint32_t> vec(tokens, tokens + count);
+        bool ok = vulkan_.forward_prefill_multimodal(vec, start_pos, mm_slices, out_last_logits, out_next_token);
+        if (!ok) last_error_ = vulkan_.get_last_error();
+        metrics_.last_prefill_ms = vulkan_.get_metrics().last_prefill_ms;
+        return ok;
+    }
+
+    bool decode_step(uint32_t token, int pos, float* out_logits, uint32_t* out_next_token) override {
+        if (!vulkan_.is_initialized()) { last_error_ = "VulkanNativeSession not initialized"; return false; }
+        bool ok = vulkan_.forward_decode(token, pos, out_logits, out_next_token);
+        if (!ok) last_error_ = vulkan_.get_last_error();
+        metrics_.last_decode_ms = vulkan_.get_metrics().last_decode_ms;
+        return ok;
+    }
+
+    bool reset_kv_cache() override {
+        bool ok = vulkan_.reset_kv_cache();
+        if (!ok) last_error_ = vulkan_.get_last_error();
+        return ok;
+    }
+
+    void shutdown() override {
+        vulkan_.shutdown();
+        metrics_ = {};
+        last_error_.clear();
+    }
+
+    SessionMetrics get_metrics() const override { return metrics_; }
+    std::string get_last_error() const override { return last_error_; }
+
+private:
+    HavenVulkanEngine vulkan_;
+    SessionMetrics metrics_{};
+    std::string last_error_;
+};
+
 } // namespace
 
 std::unique_ptr<IHavenSession> HavenSessionFactory::create_cpu_session() {
@@ -276,6 +365,10 @@ std::unique_ptr<IHavenSession> HavenSessionFactory::create_cpu_session() {
 
 std::unique_ptr<IHavenSession> HavenSessionFactory::create_cuda_session() {
     return std::make_unique<CudaNativeSession>();
+}
+
+std::unique_ptr<IHavenSession> HavenSessionFactory::create_vulkan_session() {
+    return std::make_unique<VulkanNativeSession>();
 }
 
 std::unique_ptr<IHavenSession> HavenSessionFactory::create_for_plan(HavenEngine& host,
@@ -294,6 +387,18 @@ std::unique_ptr<IHavenSession> HavenSessionFactory::create_for_plan(HavenEngine&
             log << "[HavenSession] CUDA init failed (" << s->get_last_error() << ") -> falling back to AVX2 CPU. ";
         } else {
             log << "[HavenSession] CUDA requested but unavailable -> falling back to AVX2 CPU. ";
+        }
+    } else if (plan.selected_backend == BackendKind::VULKAN_NATIVE) {
+        if (HavenVulkanEngine::is_vulkan_compiled() && HavenVulkanEngine::get_device_count() > 0) {
+            auto s = create_vulkan_session();
+            if (s->initialize(host, cfg)) {
+                log << "[HavenSession] Activated " << s->backend_name() << " (" << s->get_metrics().device_summary << ")";
+                out_log = log.str();
+                return s;
+            }
+            log << "[HavenSession] Vulkan init failed (" << s->get_last_error() << ") -> falling back to AVX2 CPU. ";
+        } else {
+            log << "[HavenSession] Vulkan requested but unavailable -> falling back to AVX2 CPU. ";
         }
     } else if (plan.selected_backend == BackendKind::TPU_PJRT) {
         log << "[HavenSession] TPU_PJRT session dispatch uses dedicated HavenTpuGemma4Engine -> falling back to AVX2 CPU session. ";

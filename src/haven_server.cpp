@@ -7,6 +7,7 @@
 #include "haven/haven_tpu_gemma4.h"
 #include "haven/haven_tpu_scheduler.h"
 #include "haven/haven_cuda.h"
+#include "haven/haven_vulkan.h"
 #include "haven/haven_intelligence.h"
 #include <iostream>
 #include <fstream>
@@ -49,6 +50,8 @@ namespace haven {
 struct TpuServerOptions {
     bool enable_onchip = false;
     bool enable_cuda_native = false;
+    bool enable_vulkan_native = false;
+    bool host_resident_pleias = false;
     bool force_cuda_pjrt = false;
     bool exact_math = false;
     bool use_int8 = true;
@@ -186,6 +189,7 @@ public:
         tpu_gemma4_.shutdown();
         tpu_backend_.shutdown();
         cuda_engine_.shutdown();
+        vulkan_engine_.shutdown();
 #ifdef _WIN32
         WSACleanup();
 #endif
@@ -241,17 +245,20 @@ private:
     HavenTpuGemma4Engine tpu_gemma4_;
     TpuContinuousBatchScheduler tpu_scheduler_;
     HavenCudaEngine cuda_engine_;
+    HavenVulkanEngine vulkan_engine_;
     HavenModuleLoader module_loader_;
     ExecutionPlan active_plan_;
     bool has_active_plan_ = false;
     bool is_mlx_active_ = false;
     bool tpu_onchip_active_ = false;
     bool cuda_native_active_ = false;
+    bool vulkan_native_active_ = false;
     std::atomic<bool> tpu_scheduler_active_{false};
     std::mutex engine_mutex_;
     struct StatusSnapshot {
         bool model_loaded = false;
         bool cuda_active = false;
+        bool vulkan_active = false;
         bool tpu_active = false;
         bool mlx_active = false;
         bool vision_active = false;
@@ -285,6 +292,7 @@ private:
         StatusSnapshot snap;
         snap.model_loaded = model_loaded_;
         snap.cuda_active = cuda_native_active_;
+        snap.vulkan_active = vulkan_native_active_;
         snap.tpu_active = tpu_onchip_active_;
         snap.mlx_active = is_mlx_active_;
         snap.vision_active = haven_engine_.has_vision();
@@ -651,6 +659,8 @@ private:
         tpu_gemma4_.shutdown();
         cuda_native_active_ = false;
         cuda_engine_.shutdown();
+        vulkan_native_active_ = false;
+        vulkan_engine_.shutdown();
         mlx_engine_.unload();
 
         // Header-first Model Intelligence Probe & Zero-Bloat Microkernel Module Hot-Swap
@@ -663,6 +673,8 @@ private:
                 ropts.target_context_len = static_cast<uint32_t>(std::clamp(tpu_opts_.max_seq_len, 256, 8192));
                 if (tpu_opts_.enable_cuda_native && !tpu_opts_.force_cuda_pjrt) {
                     ropts.preferred_backend = BackendKind::CUDA_NATIVE;
+                } else if (tpu_opts_.enable_vulkan_native) {
+                    ropts.preferred_backend = BackendKind::VULKAN_NATIVE;
                 } else if (tpu_opts_.enable_onchip) {
                     ropts.preferred_backend = BackendKind::TPU_PJRT;
                 }
@@ -742,8 +754,31 @@ private:
             }
         }
 
+        // Optional Native Cross-Vendor Vulkan Compute Backend (--vulkan or --gpu on AMD/Intel/NVIDIA!)
+        if (!cuda_native_active_ && tpu_opts_.enable_vulkan_native &&
+            HavenVulkanEngine::is_vulkan_compiled() && HavenVulkanEngine::get_device_count() > 0) {
+            VulkanEngineConfig vcfg;
+            vcfg.max_seq_len = std::clamp(tpu_opts_.max_seq_len, 256, 8192);
+            vcfg.host_resident_pleias = tpu_opts_.host_resident_pleias;
+            std::cout << "[HavenServer] Initializing Native Cross-Vendor Vulkan Compute Engine ("
+                      << HavenVulkanEngine::get_device_summary(vcfg.device_id)
+                      << ", max_seq=" << vcfg.max_seq_len
+                      << (vcfg.host_resident_pleias ? ", HostPleias" : ", FullGPU") << ")...\n" << std::flush;
+            if (vulkan_engine_.initialize(haven_engine_, vcfg)) {
+                vulkan_native_active_ = true;
+                const auto& vm = vulkan_engine_.get_metrics();
+                std::cout << "[HavenServer] ✓ Native Vulkan Engine ACTIVE (" << vm.device_name
+                          << ", Weights=" << (static_cast<double>(vm.weight_vram_bytes) / (1024.0 * 1024.0 * 1024.0))
+                          << " GiB, KV=" << (static_cast<double>(vm.kv_vram_bytes) / (1024.0 * 1024.0))
+                          << " MiB, Upload=" << vm.upload_ms << " ms).\n" << std::flush;
+            } else {
+                std::cerr << "[HavenServer] Native Vulkan init failed (" << vulkan_engine_.get_last_error()
+                          << ") — falling back to PJRT / AVX2 CPU.\n" << std::flush;
+            }
+        }
+
         // Optional Model-General Full On-Chip Cloud TPU / NVIDIA GPU PJRT Acceleration (--tpu / --gpu / HAVEN_TPU_ONCHIP=1)
-        if (!cuda_native_active_ && tpu_opts_.enable_onchip) {
+        if (!cuda_native_active_ && !vulkan_native_active_ && tpu_opts_.enable_onchip) {
             const auto& mc = haven_engine_.get_config();
             std::string support_err;
             if (HavenTpuGemma4Engine::is_model_supported(haven_engine_, support_err)) {
@@ -1511,9 +1546,11 @@ private:
         const uint32_t max_ctx = haven_engine_.get_config().max_context_length;
         const std::string active_be = cuda_native_active_
             ? "cuda_native"
-            : (tpu_onchip_active_
-                ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
-                : (is_mlx_active_ ? "apple_mlx" : "cpu_avx2"));
+            : (vulkan_native_active_
+                ? "vulkan_native"
+                : (tpu_onchip_active_
+                    ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
+                    : (is_mlx_active_ ? "apple_mlx" : "cpu_avx2")));
         std::ostringstream ss;
         ss << "{"
            << "\"ok\":true,"
@@ -2674,9 +2711,11 @@ private:
 
         const int max_ctx = cuda_native_active_
             ? std::min<int>(static_cast<int>(cfg.max_context_length), cuda_engine_.get_config().max_seq_len)
-            : (tpu_onchip_active_
-                ? std::min<int>(static_cast<int>(cfg.max_context_length), tpu_gemma4_.get_config().max_seq_len)
-                : static_cast<int>(cfg.max_context_length));
+            : (vulkan_native_active_
+                ? std::min<int>(static_cast<int>(cfg.max_context_length), vulkan_engine_.get_config().max_seq_len)
+                : (tpu_onchip_active_
+                    ? std::min<int>(static_cast<int>(cfg.max_context_length), tpu_gemma4_.get_config().max_seq_len)
+                    : static_cast<int>(cfg.max_context_length)));
         const size_t max_prompt_tokens = std::min<size_t>(8192, static_cast<size_t>(max_ctx > 1 ? max_ctx - 1 : 1));
 
         // Tokenize segments & assemble exact MultimodalEmbeddingSlice spans + 64-bit content signatures
@@ -2774,7 +2813,7 @@ private:
         }
 
         int active_pos = static_cast<int>(common_prefix);
-        if (!tpu_onchip_active_ && !cuda_native_active_) {
+        if (!tpu_onchip_active_ && !cuda_native_active_ && !vulkan_native_active_) {
             if (common_prefix == 0) {
                 haven_engine_.get_kv_cache().reset();
             } else {
@@ -2782,6 +2821,8 @@ private:
             }
         } else if (cuda_native_active_ && common_prefix == 0) {
             cuda_engine_.reset_kv_cache();
+        } else if (vulkan_native_active_ && common_prefix == 0) {
+            vulkan_engine_.reset_kv_cache();
         }
 
         std::vector<float> logits(cfg.vocab_size, 0.0f);
@@ -2790,6 +2831,13 @@ private:
             if (cuda_native_active_) {
                 if (!cuda_engine_.forward_decode(tok, pos, want_logits ? logits.data() : nullptr, nullptr)) {
                     std::cerr << "[HavenServer] Native CUDA forward_decode failed: " << cuda_engine_.get_last_error() << "\n" << std::flush;
+                    return false;
+                }
+                return true;
+            }
+            if (vulkan_native_active_) {
+                if (!vulkan_engine_.forward_decode(tok, pos, want_logits ? logits.data() : nullptr, nullptr)) {
+                    std::cerr << "[HavenServer] Native Vulkan forward_decode failed: " << vulkan_engine_.get_last_error() << "\n" << std::flush;
                     return false;
                 }
                 return true;
@@ -2840,6 +2888,28 @@ private:
                     : cuda_engine_.forward_prefill_multimodal(suffix, active_pos, shifted, logits.data(), nullptr);
                 if (!ok_pf) {
                     std::string err_body = "{\"error\":{\"message\":\"Native CUDA prefill failed: " + escape_json_string(cuda_engine_.get_last_error()) + "\",\"type\":\"cuda_engine_error\"}}";
+                    send_http_response(client_sock, "500 Internal Server Error", "application/json; charset=utf-8", err_body, cors_hdr);
+                    cached_tokens_.clear();
+                    cached_token_sigs_.clear();
+                    return;
+                }
+                active_pos += static_cast<int>(count);
+                prefilled_count = common_prefix + count;
+            }
+        } else if (vulkan_native_active_) {
+            if (is_client_disconnected(client_sock)) {
+                aborted_during_prefill = true;
+            } else if (common_prefix < tokens.size() && active_pos < max_ctx) {
+                size_t max_new = static_cast<size_t>(max_ctx - active_pos);
+                size_t count = std::min(tokens.size() - common_prefix, max_new);
+                std::vector<uint32_t> suffix(tokens.begin() + static_cast<std::ptrdiff_t>(common_prefix),
+                                             tokens.begin() + static_cast<std::ptrdiff_t>(common_prefix + count));
+                auto shifted = build_shifted_slices(common_prefix, count);
+                bool ok_pf = shifted.empty()
+                    ? vulkan_engine_.forward_prefill(suffix, active_pos, logits.data(), nullptr)
+                    : vulkan_engine_.forward_prefill_multimodal(suffix, active_pos, shifted, logits.data(), nullptr);
+                if (!ok_pf) {
+                    std::string err_body = "{\"error\":{\"message\":\"Native Vulkan prefill failed: " + escape_json_string(vulkan_engine_.get_last_error()) + "\",\"type\":\"vulkan_engine_error\"}}";
                     send_http_response(client_sock, "500 Internal Server Error", "application/json; charset=utf-8", err_body, cors_hdr);
                     cached_tokens_.clear();
                     cached_token_sigs_.clear();
@@ -2907,7 +2977,7 @@ private:
         if (aborted_during_prefill) {
             cached_tokens_.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(prefilled_count));
             cached_token_sigs_.assign(token_sigs.begin(), token_sigs.begin() + static_cast<std::ptrdiff_t>(prefilled_count));
-            if (!tpu_onchip_active_ && !cuda_native_active_) haven_engine_.get_kv_cache().truncate(active_pos);
+            if (!tpu_onchip_active_ && !cuda_native_active_ && !vulkan_native_active_) haven_engine_.get_kv_cache().truncate(active_pos);
             return;
         }
 
@@ -3137,6 +3207,20 @@ private:
                                     }
                                 }
                             }
+                        } else if (vulkan_native_active_) {
+                            size_t avail = static_cast<size_t>(std::max(0, max_ctx - active_pos));
+                            size_t cnt = std::min(tool_tokens.size(), avail);
+                            if (cnt > 0) {
+                                std::vector<uint32_t> chunk(tool_tokens.begin(), tool_tokens.begin() + cnt);
+                                if (vulkan_engine_.forward_prefill(chunk, active_pos, logits.data(), nullptr)) {
+                                    active_pos += static_cast<int>(cnt);
+                                    for (uint32_t tk : chunk) {
+                                        cached_tokens_.push_back(tk);
+                                        cached_token_sigs_.push_back(static_cast<uint64_t>(tk));
+                                        context_history.push_back(tk);
+                                    }
+                                }
+                            }
                         } else if (tpu_onchip_active_) {
                             size_t avail = static_cast<size_t>(std::max(0, max_ctx - active_pos));
                             size_t cnt = std::min(tool_tokens.size(), avail);
@@ -3306,6 +3390,20 @@ private:
                             if (cnt > 0) {
                                 std::vector<uint32_t> chunk(tool_tokens.begin(), tool_tokens.begin() + cnt);
                                 if (cuda_engine_.forward_prefill(chunk, active_pos, logits.data(), nullptr)) {
+                                    active_pos += static_cast<int>(cnt);
+                                    for (uint32_t tk : chunk) {
+                                        cached_tokens_.push_back(tk);
+                                        cached_token_sigs_.push_back(static_cast<uint64_t>(tk));
+                                        context_history.push_back(tk);
+                                    }
+                                }
+                            }
+                        } else if (vulkan_native_active_) {
+                            size_t avail = static_cast<size_t>(std::max(0, max_ctx - active_pos));
+                            size_t cnt = std::min(tool_tokens.size(), avail);
+                            if (cnt > 0) {
+                                std::vector<uint32_t> chunk(tool_tokens.begin(), tool_tokens.begin() + cnt);
+                                if (vulkan_engine_.forward_prefill(chunk, active_pos, logits.data(), nullptr)) {
                                     active_pos += static_cast<int>(cnt);
                                     for (uint32_t tk : chunk) {
                                         cached_tokens_.push_back(tk);
@@ -3718,9 +3816,11 @@ private:
 
             std::string active_backend = snap.cuda_active
                 ? "cuda_native"
-                : (snap.tpu_active
-                    ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
-                    : (snap.mlx_active ? "apple_mlx" : "cpu_avx2"));
+                : (snap.vulkan_active
+                    ? "vulkan_native"
+                    : (snap.tpu_active
+                        ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
+                        : (snap.mlx_active ? "apple_mlx" : "cpu_avx2")));
             TpuSchedulerStats sstats = tpu_scheduler_active_.load(std::memory_order_relaxed)
                 ? tpu_scheduler_.get_stats() : TpuSchedulerStats{};
             std::string json = "{\"ok\":true,\"status\":\"sovereign_online\",\"engine\":\"haven-cpp-v2.0\",\"active_backend\":\"" + active_backend
@@ -3739,7 +3839,11 @@ private:
                              + ",\"tpu_platform\":\"" + escape_json_string(snap.tpu_platform)
                              + "\",\"vault_format\":\"64-bit Haven Memory Bank (.hmb)\",\"cpu_arch\":\"AVX2+FMA3\",\"memory_count\":"
                              + std::to_string(snap.memory_count) + ",\"gallery_images\":" + std::to_string(img_count)
-                             + ",\"backends\":{\"llm\":\"" + (snap.tpu_active ? "TPU Trillium On-Chip HBM3" : "Haven Native AVX2")
+                             + ",\"backends\":{\"llm\":\""
+                             + std::string(snap.tpu_active ? "TPU Trillium On-Chip HBM3"
+                                 : (snap.cuda_active ? "Haven Native CUDA"
+                                 : (snap.vulkan_active ? "Haven Native Vulkan"
+                                 : (snap.mlx_active ? "Haven Native Apple MLX" : "Haven Native AVX2"))))
                              + "\",\"diffusion\":\"127.0.0.1:1235 (haven-diffusion)\"}}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", json, cors_hdr);
         }
@@ -3875,6 +3979,7 @@ private:
         }
         else if (path == "/health") {
             bool cuda_active = false;
+            bool vulkan_active = false;
             bool tpu_active = false;
             bool mlx_active = false;
             bool vision_active = false;
@@ -3883,6 +3988,7 @@ private:
             {
                 std::lock_guard<std::mutex> slk(status_mtx_);
                 cuda_active = status_snap_.cuda_active;
+                vulkan_active = status_snap_.vulkan_active;
                 tpu_active = status_snap_.tpu_active;
                 mlx_active = status_snap_.mlx_active;
                 vision_active = status_snap_.vision_active;
@@ -3892,14 +3998,17 @@ private:
             const bool is_busy = inference_busy_.load(std::memory_order_acquire);
             std::string backend_name = cuda_active
                 ? "cuda_native"
-                : (tpu_active
-                    ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
-                    : (mlx_active ? "apple_mlx" : "cpu_avx2"));
+                : (vulkan_active
+                    ? "vulkan_native"
+                    : (tpu_active
+                        ? (tpu_scheduler_active_.load(std::memory_order_relaxed) ? "tpu_onchip_batched" : "tpu_onchip")
+                        : (mlx_active ? "apple_mlx" : "cpu_avx2")));
             std::string resp_body = "{\"status\":\"sovereign_online\",\"engine\":\"haven-cpp-v2.0\",\"backend\":\"" + backend_name
                                   + "\",\"busy\":" + std::string(is_busy ? "true" : "false")
                                   + ",\"vision\":" + std::string(vision_active ? "true" : "false")
                                   + ",\"persona\":\"" + escape_json_string(def_persona)
                                   + "\",\"cuda_native\":" + std::string(cuda_active ? "true" : "false")
+                                  + ",\"vulkan_native\":" + std::string(vulkan_active ? "true" : "false")
                                   + ",\"tpu_onchip\":" + std::string(tpu_active ? "true" : "false")
                                   + ",\"tpu_batch_capacity\":" + std::to_string(tpu_slots) + ",\"gateway\":true}";
             send_http_response(sock, "200 OK", "application/json; charset=utf-8", resp_body, cors_hdr);
@@ -4162,6 +4271,9 @@ private:
             haven_engine_.get_kv_cache().reset();
             if (cuda_native_active_) {
                 cuda_engine_.reset_kv_cache();
+            }
+            if (vulkan_native_active_) {
+                vulkan_engine_.reset_kv_cache();
             }
             if (tpu_onchip_active_) {
                 tpu_gemma4_.reset_kv_cache();
@@ -4699,7 +4811,9 @@ int main(int argc, char** argv) {
                       << "  --hmb <vault.hmb>         Shared 64-bit HMB vault path (or HAVEN_HMB_PATH; default: wwwroot/aura_vault.hmb)\n"
                       << "  --persona <none|aura>     Default system persona when no system message is sent (default: none)\n"
                       << "  --tpu, --tpu-onchip       Serve dense/MoE transformers on Cloud TPU (libtpu.so) or auto-fallback CUDA\n"
-                      << "  --gpu, --cuda             Serve on NVIDIA CUDA GPU (native zero-compile CUDA if compiled, else PJRT)\n"
+                      << "  --gpu, --cuda             Serve on GPU (native CUDA on NVIDIA, native Vulkan on AMD/Intel, else PJRT)\n"
+                      << "  --vulkan                  Serve on AMD/NVIDIA/Intel GPU via native Vulkan Compute shaders\n"
+                      << "  --host-pleias             Keep Gemma 4 Pleias table in host RAM (~2.15 GiB VRAM saved on E4B!)\n"
                       << "  --exact                   Exact FP32-activation math (+ FP32 KV & FP32 prefill on CUDA for 1.00000000 parity)\n"
                       << "  --cuda-pjrt               Force OpenXLA PJRT CUDA plugin (xla_cuda_plugin.so) instead of native CUDA\n"
                       << "  --tpu-replicas <1|2|4|8>  Tensor-parallel chips over Optical ICI / NVLink (default: auto)\n"
@@ -4737,8 +4851,13 @@ int main(int argc, char** argv) {
             tpu_opts.enable_onchip = true;
         } else if (arg == "--gpu" || arg == "--cuda") {
             tpu_opts.enable_cuda_native = true;
+            if (arg == "--gpu") tpu_opts.enable_vulkan_native = true;
             tpu_opts.enable_onchip = true;
             if (tpu_opts.libtpu_path.empty()) tpu_opts.libtpu_path = "cuda";
+        } else if (arg == "--vulkan") {
+            tpu_opts.enable_vulkan_native = true;
+        } else if (arg == "--host-pleias") {
+            tpu_opts.host_resident_pleias = true;
         } else if (arg == "--exact") {
             tpu_opts.exact_math = true;
         } else if (arg == "--cuda-pjrt") {

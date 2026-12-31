@@ -1,0 +1,166 @@
+#version 460
+// Embed Dequantize Rows Shader (reads token IDs from GPU buffer -> 100% single-CB reusable!)
+// Supports Q6_K, IQ4_XS, Q5_K, Q4_K, IQ4_NL, Q8_0, Q5_1, Q5_0, Q4_0, BF16, F16, F32.
+// Dispatch: ((K + 255) / 256, S, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf    { uint  W[]; };
+layout(set = 0, binding = 1) readonly buffer IdsBuf  { uint  Ids[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float Out[]; };
+
+layout(push_constant) uniform Push {
+    uint qtype;
+    uint K;
+    uint vocab_size;
+    uint row_bytes;
+    uint ids_offset;
+    float scale;
+} pc;
+
+const int kIq4Nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+);
+
+uint load_u8(uint byte_off) {
+    return (W[byte_off >> 2u] >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+int load_i8(uint byte_off) {
+    uint b = load_u8(byte_off);
+    return (b >= 128u) ? (int(b) - 256) : int(b);
+}
+
+uint load_u16(uint byte_off) {
+    uint sh = (byte_off & 3u) << 3u;
+    uint w0 = W[byte_off >> 2u];
+    if ((byte_off & 3u) <= 2u) return (w0 >> sh) & 0xFFFFu;
+    uint w1 = W[(byte_off >> 2u) + 1u];
+    return ((w0 >> 24u) & 0xFFu) | ((w1 & 0xFFu) << 8u);
+}
+
+uint load_u32(uint byte_off) {
+    uint rem = byte_off & 3u;
+    uint idx = byte_off >> 2u;
+    uint w0 = W[idx];
+    if (rem == 0u) return w0;
+    return (w0 >> (rem << 3u)) | (W[idx + 1u] << ((4u - rem) << 3u));
+}
+
+float fp16_to_f32(uint h) { return unpackHalf2x16(h & 0xFFFFu).x; }
+float bf16_to_f32(uint b) { return uintBitsToFloat((b & 0xFFFFu) << 16u); }
+
+void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = load_u8(scales_off + j) & 63u;
+        mn = load_u8(scales_off + j + 4u) & 63u;
+    } else {
+        uint qj4 = load_u8(scales_off + j + 4u);
+        uint qjm = load_u8(scales_off + j - 4u);
+        uint qj0 = load_u8(scales_off + j);
+        sc = (qj4 & 0x0Fu) | ((qjm >> 6u) << 4u);
+        mn = (qj4 >> 4u)   | ((qj0 >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint s   = gl_WorkGroupID.y;
+    if (col >= pc.K) return;
+
+    uint tok = Ids[pc.ids_offset + s];
+    if (tok >= pc.vocab_size) tok = 0u;
+    uint row_off = tok * pc.row_bytes;
+    float val = 0.0;
+
+    if (pc.qtype == 14u) {
+        // Q6_K (210 bytes / 256 elems)
+        uint b = col >> 8u;
+        uint rem = col & 255u;
+        uint c = rem >> 7u;      // 0 or 1 (128-elem half)
+        uint r128 = rem & 127u;
+        uint grp = r128 >> 5u;   // 0..3
+        uint l = r128 & 31u;     // 0..31
+        uint bo = row_off + b * 210u;
+        float d = fp16_to_f32(load_u16(bo + 208u));
+        uint ql_byte = load_u8(bo + (c << 6u) + ((grp & 1u) << 5u) + l);
+        uint qh_byte = load_u8(bo + 128u + (c << 5u) + l);
+        uint nib = (grp >= 2u) ? (ql_byte >> 4u) : (ql_byte & 0x0Fu);
+        uint hi2 = (qh_byte >> (grp << 1u)) & 3u;
+        int sc = load_i8(bo + 192u + (c << 3u) + (grp << 1u) + (l >> 4u));
+        val = d * float(sc) * float(int(nib | (hi2 << 4u)) - 32);
+    } else if (pc.qtype == 23u) {
+        // IQ4_XS (136 bytes / 256 elems)
+        uint b = col >> 8u;
+        uint rem = col & 255u;
+        uint ib = rem >> 5u;
+        uint l = rem & 31u;
+        uint bo = row_off + b * 136u;
+        float d = fp16_to_f32(load_u16(bo));
+        uint sh = load_u16(bo + 2u);
+        uint sl = load_u8(bo + 4u + (ib >> 1u));
+        int ls = int(((sl >> (4u * (ib & 1u))) & 0x0Fu) | (((sh >> (2u * ib)) & 3u) << 4u));
+        uint qb = load_u8(bo + 8u + (ib << 4u) + (l & 15u));
+        uint idx = (l >= 16u) ? (qb >> 4u) : (qb & 0x0Fu);
+        val = d * float(ls - 32) * float(kIq4Nl[idx]);
+    } else if (pc.qtype == 13u) {
+        // Q5_K (176 bytes / 256 elems)
+        uint b = col >> 8u;
+        uint rem = col & 255u;
+        uint j = rem >> 6u;
+        uint r64 = rem & 63u;
+        uint l = r64 & 31u;
+        bool hi = (r64 >= 32u);
+        uint bo = row_off + b * 176u;
+        float d = fp16_to_f32(load_u16(bo));
+        float dmin = fp16_to_f32(load_u16(bo + 2u));
+        uint sc, mn;
+        get_scale_min_k4(2u * j + (hi ? 1u : 0u), bo + 4u, sc, mn);
+        uint qhb = load_u8(bo + 16u + l);
+        uint qlb = load_u8(bo + 48u + (j << 5u) + l);
+        uint q = (hi ? (qlb >> 4u) : (qlb & 0x0Fu)) + (((qhb & (1u << (2u * j + (hi ? 1u : 0u)))) != 0u) ? 16u : 0u);
+        val = d * float(sc) * float(q) - dmin * float(mn);
+    } else if (pc.qtype == 12u) {
+        // Q4_K (144 bytes / 256 elems)
+        uint b = col >> 8u;
+        uint rem = col & 255u;
+        uint j = rem >> 6u;
+        uint r64 = rem & 63u;
+        uint l = r64 & 31u;
+        bool hi = (r64 >= 32u);
+        uint bo = row_off + b * 144u;
+        float d = fp16_to_f32(load_u16(bo));
+        float dmin = fp16_to_f32(load_u16(bo + 2u));
+        uint sc, mn;
+        get_scale_min_k4(2u * j + (hi ? 1u : 0u), bo + 4u, sc, mn);
+        uint qlb = load_u8(bo + 16u + (j << 5u) + l);
+        uint q = hi ? (qlb >> 4u) : (qlb & 0x0Fu);
+        val = d * float(sc) * float(q) - dmin * float(mn);
+    } else if (pc.qtype == 20u) {
+        uint b = col >> 5u; uint l = col & 31u;
+        uint bo = row_off + b * 18u;
+        float d = fp16_to_f32(load_u16(bo));
+        uint qb = load_u8(bo + 2u + (l & 15u));
+        uint idx = (l >= 16u) ? (qb >> 4u) : (qb & 0x0Fu);
+        val = d * float(kIq4Nl[idx]);
+    } else if (pc.qtype == 8u) {
+        uint b = col >> 5u; uint l = col & 31u;
+        uint bo = row_off + b * 34u;
+        val = fp16_to_f32(load_u16(bo)) * float(load_i8(bo + 2u + l));
+    } else if (pc.qtype == 2u) {
+        uint b = col >> 5u; uint l = col & 31u;
+        uint bo = row_off + b * 18u;
+        uint qb = load_u8(bo + 2u + (l & 15u));
+        uint q = (l >= 16u) ? (qb >> 4u) : (qb & 0x0Fu);
+        val = fp16_to_f32(load_u16(bo)) * float(int(q) - 8);
+    } else if (pc.qtype == 30u) {
+        val = bf16_to_f32(load_u16(row_off + (col << 1u)));
+    } else if (pc.qtype == 1u) {
+        val = fp16_to_f32(load_u16(row_off + (col << 1u)));
+    } else {
+        val = uintBitsToFloat(load_u32(row_off + (col << 2u)));
+    }
+
+    Out[s * pc.K + col] = val * pc.scale;
+}

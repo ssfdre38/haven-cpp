@@ -1,5 +1,6 @@
 #include "haven/haven_intelligence.h"
 #include "haven/haven_cuda.h"
+#include "haven/haven_vulkan.h"
 #include "haven/haven_quant_spec.h"
 #include <algorithm>
 #include <chrono>
@@ -759,6 +760,16 @@ HardwareProfile HavenModelIntelligence::probe_hardware() {
         }
     }
 
+    // Probe native zero-compile Vulkan compute backend (AMD / NVIDIA / Intel)
+    hw.vulkan_compiled = HavenVulkanEngine::is_vulkan_compiled();
+    if (hw.vulkan_compiled) {
+        hw.vulkan_device_count = HavenVulkanEngine::get_device_count();
+        if (hw.vulkan_device_count > 0) {
+            hw.vulkan_device_summary = HavenVulkanEngine::get_device_summary(0);
+            hw.vulkan_total_vram_bytes = HavenVulkanEngine::get_device_vram_bytes(0);
+        }
+    }
+
     // Probe Cloud TPU PJRT library
     const char* env_tpu = std::getenv("HAVEN_LIBTPU_PATH");
     const std::vector<std::string> tpu_candidates = {
@@ -830,8 +841,11 @@ ExecutionPlan HavenModelIntelligence::plan_execution(const ModelFingerprint& fp,
     uint64_t scratch_est = fp.has_moe ? (640ULL * 1024ULL * 1024ULL) : (384ULL * 1024ULL * 1024ULL);
     uint64_t needed_bytes = fp.llm_weight_bytes + kv_scaled + scratch_est;
 
-    plan.fits_in_vram = (hw.cuda_device_count > 0 && hw.cuda_total_vram_bytes > 0 &&
+    const bool fits_cuda_vram = (hw.cuda_device_count > 0 && hw.cuda_total_vram_bytes > 0 &&
                          needed_bytes <= static_cast<uint64_t>(static_cast<double>(hw.cuda_total_vram_bytes) * 0.94));
+    const bool fits_vk_vram = (hw.vulkan_device_count > 0 && hw.vulkan_total_vram_bytes > 0 &&
+                         needed_bytes <= static_cast<uint64_t>(static_cast<double>(hw.vulkan_total_vram_bytes) * 0.94));
+    plan.fits_in_vram = fits_cuda_vram || fits_vk_vram;
     plan.fits_in_ram  = (hw.total_ram_bytes == 0 || needed_bytes <= hw.total_ram_bytes);
 
     // 3. Select optimal silicon backend (respecting explicit override)
@@ -840,6 +854,10 @@ ExecutionPlan HavenModelIntelligence::plan_execution(const ModelFingerprint& fp,
         plan.selected_backend_module = "haven_backend_cuda";
         plan.use_cuda_graphs = true;
         plan.decision_reason = "Explicit --cuda requested on " + hw.cuda_device_summary;
+    } else if (opts.preferred_backend == BackendKind::VULKAN_NATIVE && hw.vulkan_compiled && hw.vulkan_device_count > 0) {
+        plan.selected_backend = BackendKind::VULKAN_NATIVE;
+        plan.selected_backend_module = "haven_backend_vulkan";
+        plan.decision_reason = "Explicit --vulkan requested on " + hw.vulkan_device_summary;
     } else if (opts.preferred_backend == BackendKind::TPU_PJRT && hw.tpu_available) {
         plan.selected_backend = BackendKind::TPU_PJRT;
         plan.selected_backend_module = "haven_backend_tpu";
@@ -854,13 +872,18 @@ ExecutionPlan HavenModelIntelligence::plan_execution(const ModelFingerprint& fp,
             plan.selected_backend = BackendKind::TPU_PJRT;
             plan.selected_backend_module = "haven_backend_tpu";
             plan.decision_reason = "Cloud TPU PJRT detected (" + hw.tpu_library_path + ") for Gemma 4 on-chip HBM execution";
-        } else if (hw.cuda_compiled && hw.cuda_device_count > 0 && plan.fits_in_vram) {
+        } else if (hw.cuda_compiled && hw.cuda_device_count > 0 && fits_cuda_vram) {
             plan.selected_backend = BackendKind::CUDA_NATIVE;
             plan.selected_backend_module = "haven_backend_cuda";
             plan.use_cuda_graphs = true;
             plan.decision_reason = "Zero-compile CUDA V2 on " + hw.cuda_device_summary +
                 " fits " + fmt_gib(needed_bytes) + " cleanly in VRAM";
-        } else if (hw.cuda_compiled && hw.cuda_device_count > 0 && !plan.fits_in_vram) {
+        } else if (hw.vulkan_compiled && hw.vulkan_device_count > 0 && fits_vk_vram && !fp.has_moe) {
+            plan.selected_backend = BackendKind::VULKAN_NATIVE;
+            plan.selected_backend_module = "haven_backend_vulkan";
+            plan.decision_reason = "Native Vulkan Compute on " + hw.vulkan_device_summary +
+                " fits " + fmt_gib(needed_bytes) + " cleanly in VRAM";
+        } else if (hw.cuda_compiled && hw.cuda_device_count > 0 && !fits_cuda_vram) {
             plan.selected_backend = BackendKind::CPU_AVX2;
             plan.selected_backend_module = "haven_backend_avx2";
             plan.decision_reason = "Model (" + fmt_gib(needed_bytes) + ") exceeds GPU VRAM (" +
@@ -870,7 +893,7 @@ ExecutionPlan HavenModelIntelligence::plan_execution(const ModelFingerprint& fp,
             plan.selected_backend_module = "haven_backend_avx2";
             plan.decision_reason = hw.hmb_vmm_kernel_active
                 ? ("Native AVX2+FMA CPU backend accelerated by Linux HMB VMM (" + hw.hmb_vmm_node + ")")
-                : "No CUDA/TPU accelerator detected -> native AVX2+FMA CPU backend";
+                : "No CUDA/Vulkan/TPU accelerator detected -> native AVX2+FMA CPU backend";
         }
     }
 
@@ -887,7 +910,7 @@ ExecutionPlan HavenModelIntelligence::plan_execution(const ModelFingerprint& fp,
         if (a != plan.selected_arch_module) plan.skipped_modules.push_back(a);
     }
     static const std::vector<std::string> kAllBackends = {
-        "haven_backend_avx2", "haven_backend_cuda", "haven_backend_tpu"
+        "haven_backend_avx2", "haven_backend_cuda", "haven_backend_vulkan", "haven_backend_tpu"
     };
     for (const auto& b : kAllBackends) {
         if (b != plan.selected_backend_module) plan.skipped_modules.push_back(b);
@@ -1165,10 +1188,11 @@ const char* HavenModelIntelligence::chat_template_name(ChatTemplateFamily c) {
 
 const char* HavenModelIntelligence::backend_kind_name(BackendKind b) {
     switch (b) {
-        case BackendKind::CPU_AVX2:    return "CPU_AVX2";
-        case BackendKind::CUDA_NATIVE: return "CUDA_NATIVE";
-        case BackendKind::TPU_PJRT:    return "TPU_PJRT";
-        case BackendKind::MLX:         return "MLX";
+        case BackendKind::CPU_AVX2:      return "CPU_AVX2";
+        case BackendKind::CUDA_NATIVE:   return "CUDA_NATIVE";
+        case BackendKind::VULKAN_NATIVE: return "VULKAN_NATIVE";
+        case BackendKind::TPU_PJRT:      return "TPU_PJRT";
+        case BackendKind::MLX:           return "MLX";
         default:                       return "AUTO";
     }
 }
@@ -1247,6 +1271,7 @@ std::string HavenModelIntelligence::format_report(const ExecutionPlan& plan,
        << (hw.has_avx2 ? " [AVX2/FMA]" : "")
        << " | RAM=" << fmt_gib(hw.available_ram_bytes) << "/" << fmt_gib(hw.total_ram_bytes)
        << " | CUDA=" << (hw.cuda_device_count > 0 ? hw.cuda_device_summary : "none")
+       << (hw.vulkan_device_count > 0 ? (" | Vulkan=" + hw.vulkan_device_summary) : "")
        << (hw.tpu_available ? (" | TPU=" + hw.tpu_library_path) : "")
        << (hw.hmb_vmm_kernel_active ? (" | HMB-VMM=" + hw.hmb_vmm_node) : "") << "\n";
     ss << "  Routing Choice  : " << backend_kind_name(plan.selected_backend)
@@ -1319,6 +1344,8 @@ std::string HavenModelIntelligence::to_json(const ExecutionPlan& plan,
     ss << "\"available_ram_bytes\":" << hw.available_ram_bytes << ",";
     ss << "\"cuda_device_count\":" << hw.cuda_device_count << ",";
     ss << "\"cuda_device\":\"" << json_escape(hw.cuda_device_summary) << "\",";
+    ss << "\"vulkan_device_count\":" << hw.vulkan_device_count << ",";
+    ss << "\"vulkan_device\":\"" << json_escape(hw.vulkan_device_summary) << "\",";
     ss << "\"tpu_available\":" << (hw.tpu_available ? "true" : "false") << ",";
     ss << "\"hmb_vmm_active\":" << (hw.hmb_vmm_kernel_active ? "true" : "false");
     ss << "},";

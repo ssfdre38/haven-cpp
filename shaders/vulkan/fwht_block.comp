@@ -1,0 +1,45 @@
+#version 460
+// Orthogonal Block Walsh-Hadamard Transform (Block-256 / up to 512) for Gemma 4.5 Turbo
+// Dispatch: (total_elems / block_size, 1, 1) with 256 threads (supports block_size up to 512!).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DataBuf { float Data[]; };
+
+layout(push_constant) uniform Push {
+    uint block_size;
+} pc;
+
+shared float smem[512];
+
+void main() {
+    uint half_b = pc.block_size >> 1u;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * pc.block_size;
+
+    if (tid < half_b) {
+        smem[tid]          = Data[base + tid];
+        smem[tid + half_b] = Data[base + tid + half_b];
+    }
+    barrier();
+
+    for (uint h = 1u; h < pc.block_size; h <<= 1u) {
+        if (tid < half_b) {
+            uint grp = tid / h;
+            uint loc = tid - grp * h;
+            uint i0  = (grp << 1u) * h + loc;
+            uint i1  = i0 + h;
+            float a = smem[i0];
+            float b = smem[i1];
+            smem[i0] = a + b;
+            smem[i1] = a - b;
+        }
+        barrier();
+    }
+
+    if (tid < half_b) {
+        float inv_s = inversesqrt(float(pc.block_size));
+        Data[base + tid]          = smem[tid] * inv_s;
+        Data[base + tid + half_b] = smem[tid + half_b] * inv_s;
+    }
+}

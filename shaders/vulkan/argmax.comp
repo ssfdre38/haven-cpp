@@ -1,0 +1,59 @@
+#version 460
+// 2-Stage On-GPU Argmax Reduction (Stage 1: 256 workgroups x 256 threads -> 256 partial maxes; Stage 2: 1 WG -> 1 uint32!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer InVals  { float InV[]; };
+layout(set = 0, binding = 1) readonly  buffer InIdx   { uint  InI[]; };
+layout(set = 0, binding = 2) writeonly buffer OutVals { float OutV[]; };
+layout(set = 0, binding = 3) writeonly buffer OutIdx  { uint  OutI[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint stage; // 0 = stage1 (InV=logits, V=count), 1 = stage2 (InV=blk_vals, InI=blk_idx, count=256)
+} pc;
+
+shared float sv[256];
+shared uint  si[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    float bv = -3.402823466e+38;
+    uint  bi = 0u;
+
+    if (pc.stage == 0u) {
+        uint stride = 256u * 256u;
+        for (uint i = gid * 256u + tid; i < pc.count; i += stride) {
+            float v = InV[i];
+            if (v > bv) { bv = v; bi = i; }
+        }
+    } else {
+        if (tid < pc.count) {
+            bv = InV[tid];
+            bi = InI[tid];
+        }
+    }
+
+    sv[tid] = bv;
+    si[tid] = bi;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (sv[tid + s] > sv[tid]) {
+                sv[tid] = sv[tid + s];
+                si[tid] = si[tid + s];
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (pc.stage == 0u) {
+            OutV[gid] = sv[0];
+            OutI[gid] = si[0];
+        } else {
+            OutI[0] = si[0];
+        }
+    }
+}

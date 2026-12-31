@@ -1,0 +1,156 @@
+#version 460
+// Exact Online-Softmax GQA Attention (SWA + 4-Sink + Global + Softcap + Bidirectional Multimodal Mask)
+// Portable across AMD Wave64, Wave32, NVIDIA Warp32, Intel Xe!
+// Dispatch: (H, S, 1) with 256 threads (8 virtual 32-lane groups via shared memory!).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer QBuf     { float Q[]; };
+layout(set = 0, binding = 1) readonly  buffer KCache   { float KC[]; };
+layout(set = 0, binding = 2) readonly  buffer VCache   { float VC[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf   { float Out[]; };
+layout(set = 0, binding = 4) readonly  buffer StepBuf  { uint  StepArgs[]; }; // [1]=pos
+layout(set = 0, binding = 5) readonly  buffer BidirBuf { int   BidirEnd[]; };
+
+layout(push_constant) uniform Push {
+    uint  S;
+    uint  use_dev_pos;
+    int   start_pos_val;
+    int   max_seq_len;
+    uint  H;
+    uint  Hkv;
+    uint  HD;
+    int   swa_win;
+    uint  is_swa;
+    float attn_scale;
+    float attn_softcap;
+    uint  has_bidir;
+} pc;
+
+shared float sq[512];
+shared float s_dot[8][32];
+shared float sm_m[8];
+shared float sm_l[8];
+shared float sm_alpha[8];
+shared float sm_beta[8];
+shared float sm_out[8 * 512];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint wid = tid >> 5u;   // 0..7
+    uint lane = tid & 31u;  // 0..31
+    if (h >= pc.H || s >= pc.S) return;
+
+    int start_pos = (pc.use_dev_pos != 0u) ? int(StepArgs[1]) : pc.start_pos_val;
+    uint gqa_ratio = (pc.Hkv > 0u) ? (pc.H / pc.Hkv) : 1u;
+    uint kvh = min(h / max(1u, gqa_ratio), max(1u, pc.Hkv) - 1u);
+    uint kv_dim = pc.Hkv * pc.HD;
+    uint kv_off = kvh * pc.HD;
+
+    uint qoff = (s * pc.H + h) * pc.HD;
+    for (uint d = tid; d < pc.HD; d += 256u) {
+        sq[d] = Q[qoff + d] * pc.attn_scale;
+    }
+    barrier();
+
+    int cur_pos = start_pos + int(s);
+    int raw_seq_len = cur_pos + 1;
+    if (pc.is_swa != 0u && pc.has_bidir != 0u) {
+        int bend = BidirEnd[s];
+        if (bend > raw_seq_len) raw_seq_len = min(bend, cur_pos + pc.swa_win);
+    }
+    int seq_len = min(raw_seq_len, pc.max_seq_len);
+    if (seq_len <= 0) {
+        for (uint d = tid; d < pc.HD; d += 256u) Out[qoff + d] = 0.0;
+        return;
+    }
+
+    int s_start = (pc.is_swa != 0u) ? max(0, cur_pos - pc.swa_win + 1) : 0;
+    bool use_sinks = (pc.is_swa != 0u && s_start > 4);
+    int active_len = use_sinks ? (4 + (seq_len - s_start)) : (seq_len - s_start);
+
+    float acc[16];
+    uint elems_per_lane = (pc.HD + 31u) >> 5u;
+    for (uint e = 0u; e < 16u; ++e) acc[e] = 0.0;
+
+    float m_w = -3.402823466e+38;
+    float l_w = 0.0;
+
+    int max_iters = (active_len + 7) >> 3;
+    for (int it = 0; it < max_iters; ++it) {
+        int ti = it * 8 + int(wid);
+        bool valid_t = (ti < active_len);
+        float dot_f = 0.0;
+        uint t_base = 0u;
+        if (valid_t) {
+            int pos_t = use_sinks ? ((ti < 4) ? ti : (s_start + (ti - 4))) : (s_start + ti);
+            t_base = uint(pos_t) * kv_dim + kv_off;
+            for (uint e = 0u; e < elems_per_lane; ++e) {
+                uint d = (e << 5u) + lane;
+                if (d < pc.HD) dot_f = fma(sq[d], KC[t_base + d], dot_f);
+            }
+        }
+        s_dot[wid][lane] = dot_f;
+        barrier();
+        for (uint st = 16u; st > 0u; st >>= 1u) {
+            if (lane < st) s_dot[wid][lane] += s_dot[wid][lane + st];
+            barrier();
+        }
+        if (lane == 0u) {
+            if (valid_t) {
+                float sc = s_dot[wid][0];
+                if (pc.attn_softcap > 0.0) sc = pc.attn_softcap * tanh(sc / pc.attn_softcap);
+                float m_new = max(m_w, sc);
+                float alpha = (l_w > 0.0) ? exp(m_w - m_new) : 0.0;
+                float beta  = exp(sc - m_new);
+                l_w = fma(l_w, alpha, beta);
+                m_w = m_new;
+                sm_alpha[wid] = alpha;
+                sm_beta[wid]  = beta;
+            } else {
+                sm_alpha[wid] = 1.0;
+                sm_beta[wid]  = 0.0;
+            }
+        }
+        barrier();
+        if (valid_t) {
+            float alpha = sm_alpha[wid];
+            float beta  = sm_beta[wid];
+            for (uint e = 0u; e < elems_per_lane; ++e) {
+                uint d = (e << 5u) + lane;
+                if (d < pc.HD) acc[e] = fma(beta, VC[t_base + d], acc[e] * alpha);
+            }
+        }
+        barrier();
+    }
+
+    if (lane == 0u) {
+        sm_m[wid] = m_w;
+        sm_l[wid] = l_w;
+    }
+    for (uint e = 0u; e < elems_per_lane; ++e) {
+        uint d = (e << 5u) + lane;
+        if (d < pc.HD) sm_out[wid * 512u + d] = acc[e];
+    }
+    barrier();
+
+    float m_glob = sm_m[0];
+    for (uint w = 1u; w < 8u; ++w) {
+        if (sm_l[w] > 0.0) m_glob = max(m_glob, sm_m[w]);
+    }
+    float l_glob = 0.0;
+    float w_scale[8];
+    for (uint w = 0u; w < 8u; ++w) {
+        w_scale[w] = (sm_l[w] > 0.0) ? exp(sm_m[w] - m_glob) : 0.0;
+        l_glob = fma(sm_l[w], w_scale[w], l_glob);
+    }
+    float inv_l = (l_glob > 1e-30) ? (1.0 / l_glob) : 0.0;
+
+    for (uint d = tid; d < pc.HD; d += 256u) {
+        float val = 0.0;
+        for (uint w = 0u; w < 8u; ++w) val = fma(sm_out[w * 512u + d], w_scale[w], val);
+        Out[qoff + d] = val * inv_l;
+    }
+}

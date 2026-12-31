@@ -44,6 +44,7 @@ enum class BackendKind : uint32_t {
     AUTO = 0,
     CPU_AVX2,
     CUDA_NATIVE,
+    VULKAN_NATIVE,
     TPU_PJRT,
     MLX
 };
@@ -146,6 +147,11 @@ struct HardwareProfile {
     int         cuda_device_count = 0;
     uint64_t    cuda_total_vram_bytes = 0;
     std::string cuda_device_summary;
+
+    bool        vulkan_compiled = false;
+    int         vulkan_device_count = 0;
+    uint64_t    vulkan_total_vram_bytes = 0;
+    std::string vulkan_device_summary;
 
     bool        tpu_available = false;
     std::string tpu_library_path;
