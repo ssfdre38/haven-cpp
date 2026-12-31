@@ -1,0 +1,22 @@
+[Unit]
+Description=Haven C++ Engine - Bare-Metal ISO C++20 LLM & Vision Server (Barrer Software)
+Documentation=https://haven.barrersoftware.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=havencpp
+Group=havencpp
+WorkingDirectory=/opt/haven-cpp
+Environment=HAVEN_HOST=127.0.0.1
+Environment=HAVEN_PORT=11436
+EnvironmentFile=-/etc/haven-cpp/haven-cpp.env
+ExecStart=/opt/haven-cpp/haven-server --host ${HAVEN_HOST} --port ${HAVEN_PORT}
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

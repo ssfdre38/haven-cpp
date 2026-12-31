@@ -1,0 +1,121 @@
+{
+  "productId": "BarrerSoftware.HavenCpp",
+  "packageName": "haven-cpp",
+  "displayName": "Haven C++ Engine",
+  "version": "2.0.0",
+  "publisher": "Barrer Software",
+  "maintainer": "Barrer Software <support@barrersoftware.com>",
+  "homepage": "https://haven.barrersoftware.com",
+  "supportUrl": "https://github.com/ssfdre38/haven-cpp/issues",
+  "description": "Bare-Metal ISO C++20 LLM, Vision, CUDA/TPU & 64-Bit HMB Inference Engine",
+  "longDescription": "Haven C++ (haven-cpp) is a zero-Python, bare-metal ISO C++20 AI inference engine and OpenAI-compatible HTTP/SSE server engineered by Barrer Software.\nSupports AVX2/FMA/F16C CPU SIMD, native NVIDIA CUDA, Cloud TPU v6e PJRT/StableHLO, SigLIP Vision, shared 64-bit HMB memory vaults, and 17 on-demand sovereign plugins.",
+  "licenseFile": "../LICENSE",
+  "accentColorHex": "#F59E0B",
+  "excludeGlobs": [
+    "*.pdb",
+    "*.hmb",
+    "*.db",
+    "*.log"
+  ],
+  "windows": {
+    "defaultInstallDir": "%ProgramFiles%\\Barrer Software\\Haven C++",
+    "dataDir": "%ProgramData%\\BarrerSoftware\\HavenCpp",
+    "primaryExe": "Start_Haven_Cpp.bat",
+    "serverExe": "haven-server.exe",
+    "defaultPort": 11436,
+    "portEnvVar": "HAVEN_CPP_PORT",
+    "dataDirEnvVar": "HAVEN_CPP_DATA_DIR",
+    "launchArgsTemplate": "{port}",
+    "autoStartArgsTemplate": "--host 127.0.0.1 --port {port}",
+    "serviceArgsTemplate": "--host 127.0.0.1 --port {port}",
+    "autoStartRegistryName": "BarrerSoftwareHavenCpp",
+    "firewallRuleName": "Haven C++ Inference Server",
+    "serviceName": "HavenCpp",
+    "serviceDisplayName": "Haven C++ Inference Engine (Barrer Software)",
+    "serviceDescription": "Bare-metal ISO C++20 LLM, Vision & 64-bit HMB OpenAI-compatible inference server by Barrer Software.",
+    "startMenuFolder": "Haven C++",
+    "browserUrlTemplate": "http://127.0.0.1:{port}",
+    "launchLabel": "Launch Haven C++ Server & open Featherlight Studio",
+    "userDataDescription": "saved models, HMB vaults, and configuration",
+    "enablePortPicker": true,
+    "enableAutoStartOption": false,
+    "enableFirewallOption": true,
+    "enableDesktopShortcutOption": true,
+    "enableAddToPathOption": true,
+    "enableServiceOption": true,
+    "enableLaunchAfterInstall": true,
+    "checkDockerAndJava": false,
+    "pathSubDirs": [
+      ""
+    ],
+    "createDirectories": [
+      "%USERPROFILE%\\HavenSuite\\models\\llm"
+    ],
+    "preserveFilesOnUpgrade": [
+      "models_config.json"
+    ],
+    "processesToStop": [
+      "haven-server"
+    ],
+    "shortcuts": [
+      {
+        "name": "Haven C++ Studio Server",
+        "target": "Start_Haven_Cpp.bat",
+        "arguments": "{port}",
+        "description": "Start Haven C++ Inference Server and open Featherlight Studio",
+        "iconTarget": "haven-cpp.ico",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Open LLM Models Folder",
+        "target": "%USERPROFILE%\\HavenSuite\\models\\llm",
+        "arguments": "",
+        "description": "Drop .gguf LLM models here",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Uninstall Haven C++ Engine",
+        "target": "Uninstall.exe",
+        "arguments": "--uninstall",
+        "description": "Uninstall Haven C++ Engine",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Haven C++ Engine",
+        "target": "Start_Haven_Cpp.bat",
+        "arguments": "{port}",
+        "description": "Launch Haven C++ Inference Server & Studio",
+        "iconTarget": "haven-cpp.ico",
+        "location": "Desktop"
+      }
+    ]
+  },
+  "linux": {
+    "installPrefix": "/opt/haven-cpp",
+    "configDir": "/etc/haven-cpp",
+    "configFileName": "haven-cpp.env",
+    "dataDir": "/var/lib/haven-cpp",
+    "cliSymlink": "/usr/bin/haven-server",
+    "cliTarget": "haven-server",
+    "additionalCliSymlinks": [
+      "/usr/bin/haven-cli=haven-cli",
+      "/usr/bin/haven-bake=haven-bake"
+    ],
+    "serviceUser": "havencpp",
+    "serviceName": "haven-cpp",
+    "systemdUnitFile": "linux/haven-cpp.service",
+    "defaultPort": 11436,
+    "section": "science",
+    "priority": "optional",
+    "depends": "libc6, libstdc++6, libgomp1",
+    "recommends": "ca-certificates",
+    "executables": [
+      "haven-server",
+      "haven-cli",
+      "haven-bake"
+    ],
+    "addUserToDockerGroup": false,
+    "openUfwPort": false,
+    "envFileTemplate": "# Haven C++ Engine Configuration (managed by BarrerPack)\nHAVEN_HOST=127.0.0.1\nHAVEN_PORT={port}\nHAVEN_DATA_DIR={dataDir}\n"
+  }
+}
